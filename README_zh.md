@@ -207,3 +207,33 @@
    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=78/xiaozhi-esp32&type=Date" />
  </picture>
 </a>
+
+---
+
+## 分支说明：Agent 运行时（本仓库新增）
+
+本分支在保留上游全部能力的前提下，加了一套**设备侧 Lua Agent 运行时**：
+
+- 固件只多烧一个 Lua 5.4 运行时和少量原生能力（`sys / fs / ui / gpio / net / mcp / json`）；
+- 系统命令、技能（skill）、插件（mod）全部以 Lua 存放于设备工作区 `/agent`，**改完不用重新编译固件**；
+- 插件可重画界面并接管"增大 / 减小 / 确定"三个按键，默认禁止开机自启（编译期开关例外）；
+- 详细设计、编译开关、组件规范见 [docs/agent.md](docs/agent.md)。
+
+```
+main/agent/        C++ 胶水层（工作区、虚拟机、绑定、UI 回显、MCP 工具）
+components/lua/    Lua 5.4.7 源码（不含独立解释器）
+scripts 内置脚本   见 main/agent/scripts/（改完执行 python tools/embed_scripts.py）
+partitions/v2/     16m_agent.csv / 8m_agent.csv：给工作区留出 1MB
+```
+
+### 许可证与 AI 参与说明
+
+- 上游 xiaozhi-esp32 代码继续遵循 **MIT**（见 `LICENSE`）；
+- 本仓库新增的 agent 扩展代码采用 **Apache-2.0**（见 `LICENSE-APACHE`）；
+- 内置 Lua 解释器为 MIT（Lua.org, PUC-Rio）；
+- 三者的边界与声明见 `NOTICE`。
+
+> **声明：本仓库的 agent 扩展部分（Lua 运行时移植与绑定、agent shell、
+> skill / mod 框架、UI 回显与接管、文档）由 AI 编程助手参与生成，
+> 经人工审阅与实机编译验证后提交。** 后续维护中如出现实现分歧，以此声明
+> 与 `NOTICE` 记录的来源为准；该部分按 Apache-2.0 "AS IS" 提供，不附带担保。

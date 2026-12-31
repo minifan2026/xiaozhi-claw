@@ -1311,3 +1311,48 @@ menu "TAIJIPAI_S3_CONFIG"
 endmenu
 
 endmenu
+
+# ===================== Agent (内置 Lua 运行时) =====================
+menu "Agent (Lua runtime + shell)"
+
+    config AGENT_LUA_MEM_LIMIT_KB
+    int "Lua 堆内存上限 (KB)"
+    default 512
+    range 64 4096
+    help
+        整个 Lua 虚拟机（含所有 skill / mod）能占用的最大堆。
+        超限时脚本拿到 "not enough memory" 错误，而不是把整机拖死。
+        无 PSRAM 的板子建议 128~192。
+
+    config AGENT_TASK_STACK_KB
+    int "Lua 任务栈 (KB)"
+    default 24
+    range 8 64
+    help
+        Lua 单独跑在一个 FreeRTOS 任务上，这是它的栈大小。
+        深度递归的脚本需要更大的栈。
+
+    config AGENT_TASK_PRIORITY
+    int "Lua 任务优先级"
+    default 5
+    range 1 20
+
+    config AGENT_WS_PARTITION_LABEL
+    string "工作区分区标签"
+    default "agent"
+    help
+        工作区（/agent 挂载点）使用的 SPIFFS 分区标签。
+        需要分区表里存在该名字的 data/spiffs 分区（见 partitions/v2/16m_agent.csv）。
+        找不到分区时会自动降级为内存文件系统（掉电丢失）。
+
+    config AGENT_MOD_ALLOW_AUTOSTART
+    bool "允许插件开机自启（开发者选项，有循环崩溃风险）"
+    default n
+    help
+        默认情况下插件（mod）永远不自启动，必须由 agent 显式装载。
+        打开这个选项后，声明了 autostart = true 的插件会在开机时被启动。
+        风险：插件在启动阶段绘制界面或注册按键时出错，可能造成开机即崩溃的循环，
+        需要重新烧录才能恢复。只在开发调试时打开。
+
+endmenu
+

@@ -38,7 +38,9 @@ dependencies:
     rules:
     - if: target not in [esp32]
   78/xiaozhi-fonts: ~2.0.0
-  78/xiaozhi-wake: ~0.2.3
+  78/xiaozhi-wake:
+    version: ~0.2.3
+    override_path: ../components/xiaozhi-wake
   78/xiaozhi-aec:
     version: ~0.1.0
     rules:

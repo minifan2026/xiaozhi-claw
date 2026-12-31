@@ -621,6 +621,13 @@ public:
     void ParseMessage(const cJSON* json, ResponseSender response_sender = nullptr);
     void ParseMessage(const std::string& message, ResponseSender response_sender = nullptr);
 
+    // ---- Agent (Lua) 侧的直接调用入口 ----
+    // 让设备上的脚本能按名字同步调用同一份工具实现（默认用户工具除外），
+    // 与模型走同一套 schema / 同一套 callback，避免两套能力分裂。
+    std::string ToolsJson() const;
+    std::expected<std::string, std::string> CallTool(const std::string& name,
+                                                     const cJSON* arguments);
+
 private:
     McpServer();
     ~McpServer();

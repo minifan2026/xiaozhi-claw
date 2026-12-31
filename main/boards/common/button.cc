@@ -3,7 +3,19 @@
 #include <button_gpio.h>
 #include <esp_log.h>
 
+#include "agent/agent_ui.h"
+
 #define TAG "Button"
+
+// 事件映射：把 iot_button 的语义转成 agent 侧看到的按钮事件。
+// 显式用 int 传参，避免在头文件里暴露 agent 的类型。
+bool Button::DispatchAgent(int event) {
+    if (role_.empty()) {
+        return false;
+    }
+    auto mapped = static_cast<AgentUI::ButtonEvent>(event);
+    return AgentUI::GetInstance().DispatchButton(role_.c_str(), mapped);
+}
 
 #if CONFIG_SOC_ADC_SUPPORTED
 AdcButton::AdcButton(const button_adc_config_t& adc_config) : Button(nullptr) {
@@ -48,7 +60,7 @@ void Button::OnPressDown(std::function<void()> callback) {
     on_press_down_ = callback;
     iot_button_register_cb(button_handle_, BUTTON_PRESS_DOWN, nullptr, [](void* handle, void* usr_data) {
         Button* button = static_cast<Button*>(usr_data);
-        if (button->on_press_down_) {
+        if (button->on_press_down_ && !button->DispatchAgent(0)) {
             button->on_press_down_();
         }
     }, this);
@@ -61,7 +73,7 @@ void Button::OnPressUp(std::function<void()> callback) {
     on_press_up_ = callback;
     iot_button_register_cb(button_handle_, BUTTON_PRESS_UP, nullptr, [](void* handle, void* usr_data) {
         Button* button = static_cast<Button*>(usr_data);
-        if (button->on_press_up_) {
+        if (button->on_press_up_ && !button->DispatchAgent(1)) {
             button->on_press_up_();
         }
     }, this);
@@ -74,7 +86,7 @@ void Button::OnLongPress(std::function<void()> callback) {
     on_long_press_ = callback;
     iot_button_register_cb(button_handle_, BUTTON_LONG_PRESS_START, nullptr, [](void* handle, void* usr_data) {
         Button* button = static_cast<Button*>(usr_data);
-        if (button->on_long_press_) {
+        if (button->on_long_press_ && !button->DispatchAgent(3)) {
             button->on_long_press_();
         }
     }, this);
@@ -87,7 +99,7 @@ void Button::OnClick(std::function<void()> callback) {
     on_click_ = callback;
     iot_button_register_cb(button_handle_, BUTTON_SINGLE_CLICK, nullptr, [](void* handle, void* usr_data) {
         Button* button = static_cast<Button*>(usr_data);
-        if (button->on_click_) {
+        if (button->on_click_ && !button->DispatchAgent(2)) {
             button->on_click_();
         }
     }, this);
@@ -100,7 +112,7 @@ void Button::OnDoubleClick(std::function<void()> callback) {
     on_double_click_ = callback;
     iot_button_register_cb(button_handle_, BUTTON_DOUBLE_CLICK, nullptr, [](void* handle, void* usr_data) {
         Button* button = static_cast<Button*>(usr_data);
-        if (button->on_double_click_) {
+        if (button->on_double_click_ && !button->DispatchAgent(4)) {
             button->on_double_click_();
         }
     }, this);

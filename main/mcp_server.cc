@@ -465,3 +465,74 @@ void McpServer::DoToolCall(McpRequestContext context, std::shared_ptr<McpTool> t
         ReplyResult(context, *result, response_sender);
     });
 }
+
+// ------------------------- Agent (Lua) 侧入口 -------------------------
+
+std::string McpServer::ToolsJson() const {
+    std::lock_guard<std::mutex> lock(tools_mutex_);
+    std::string json = "[";
+    bool first = true;
+    for (const auto& tool : tools_) {
+        if (tool->user_only()) {
+            continue;
+        }
+        if (!first) {
+            json += ",";
+        }
+        first = false;
+        json += tool->to_json();
+    }
+    json += "]";
+    return json;
+}
+
+std::expected<std::string, std::string> McpServer::CallTool(const std::string& name,
+                                                            const cJSON* arguments) {
+    auto tool = FindTool(name);
+    if (tool == nullptr) {
+        return std::unexpected("tool not found: " + name);
+    }
+
+    PropertyList properties = tool->properties();
+    for (auto& property : properties) {
+        bool found = false;
+        if (cJSON_IsObject(arguments)) {
+            auto value = cJSON_GetObjectItem(arguments, property.name().c_str());
+            if (property.type() == kPropertyTypeBoolean && cJSON_IsBool(value)) {
+                auto validation = property.set_value<bool>(cJSON_IsTrue(value));
+                if (!validation) {
+                    return std::unexpected(validation.error());
+                }
+                found = true;
+            } else if (property.type() == kPropertyTypeInteger && cJSON_IsNumber(value)) {
+                auto validation = property.set_value<int>(value->valueint);
+                if (!validation) {
+                    return std::unexpected(validation.error());
+                }
+                found = true;
+            } else if (property.type() == kPropertyTypeNumber && cJSON_IsNumber(value)) {
+                auto validation = property.set_value<double>(value->valuedouble);
+                if (!validation) {
+                    return std::unexpected(validation.error());
+                }
+                found = true;
+            } else if (property.type() == kPropertyTypeString && cJSON_IsString(value)) {
+                auto validation = property.set_value<std::string>(value->valuestring);
+                if (!validation) {
+                    return std::unexpected(validation.error());
+                }
+                found = true;
+            } else if (value != nullptr) {
+                return std::unexpected("invalid type for argument: " + property.name());
+            }
+        }
+        if (!property.has_default_value() && !found) {
+            return std::unexpected("missing required argument: " + property.name());
+        }
+    }
+
+    McpRequestContext context;
+    context.modern = true;
+    return tool->Call(properties, context);
+}
+

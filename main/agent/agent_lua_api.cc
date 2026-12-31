@@ -1,0 +1,817 @@
+// agent_lua_api.cc —— Lua <-> 设备能力的绑定层
+//
+// 只暴露"设备真的能做的事"，不做假接口：
+//   sys   系统信息 / 重启 / 延时 / 日志
+//   fs    工作区文件读写（沙箱在 /agent 下）
+//   ui    原生 UI 回显 + mod 画布接管 + 按键接管
+//   gpio  扫描 / 读写 / ADC
+//   net   HTTP / TCP 连通性探测 / DNS（设备无网络时返回可捕获错误，不 panic）
+//   mcp   列出并同步调用设备自身的 MCP 工具
+//   json  cJSON 编解码
+//
+// 网络这一层就是"底层做兼容"的位置：socket 类库没法整体搬进 ESP-IDF，
+// 于是把 Lua 侧习惯的调用（http/tcp/dns）在 C 层用 lwIP + esp_http_client 落地。
+
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#include <cJSON.h>
+#include <esp_chip_info.h>
+#include <esp_heap_caps.h>
+#include <esp_http_client.h>
+#include <esp_log.h>
+#include <esp_system.h>
+#include <esp_timer.h>
+#include <driver/gpio.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+
+#include <cmath>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "agent/agent_engine.h"
+#include "agent/agent_fs.h"
+#include "agent/agent_ui.h"
+#include "mcp_server.h"
+#include "sdkconfig.h"
+
+static const char* TAG = "AgentApi";
+
+namespace {
+
+LuaEngine& Engine() {
+    return LuaEngine::GetInstance();
+}
+
+lua_State* LS() {
+    return Engine().state();
+}
+
+void PushError(lua_State* L, const std::string& message) {
+    lua_pushnil(L);
+    lua_pushlstring(L, message.data(), message.size());
+}
+
+// ---------------- cJSON <-> Lua ----------------
+
+cJSON* ToCJson(lua_State* L, int index);
+
+void PushCJson(lua_State* L, const cJSON* item) {
+    if (item == nullptr) {
+        lua_pushnil(L);
+        return;
+    }
+    if (cJSON_IsNull(item)) {
+        lua_pushnil(L);
+    } else if (cJSON_IsBool(item)) {
+        lua_pushboolean(L, cJSON_IsTrue(item));
+    } else if (cJSON_IsNumber(item)) {
+        lua_pushnumber(L, item->valuedouble);
+    } else if (cJSON_IsString(item)) {
+        lua_pushstring(L, item->valuestring != nullptr ? item->valuestring : "");
+    } else if (cJSON_IsArray(item)) {
+        lua_newtable(L);
+        int i = 1;
+        const cJSON* child = nullptr;
+        cJSON_ArrayForEach(child, item) {
+            PushCJson(L, child);
+            lua_rawseti(L, -2, i++);
+        }
+    } else if (cJSON_IsObject(item)) {
+        lua_newtable(L);
+        const cJSON* child = nullptr;
+        cJSON_ArrayForEach(child, item) {
+            if (child->string == nullptr) {
+                continue;
+            }
+            PushCJson(L, child);
+            lua_setfield(L, -2, child->string);
+        }
+    } else {
+        lua_pushnil(L);
+    }
+}
+
+cJSON* ToCJson(lua_State* L, int index) {
+    index = lua_absindex(L, index);
+    switch (lua_type(L, index)) {
+        case LUA_TNIL:
+            return cJSON_CreateNull();
+        case LUA_TBOOLEAN:
+            return cJSON_CreateBool(lua_toboolean(L, index));
+        case LUA_TNUMBER:
+            return cJSON_CreateNumber(lua_tonumber(L, index));
+        case LUA_TSTRING: {
+            size_t len = 0;
+            const char* s = lua_tolstring(L, index, &len);
+            return cJSON_CreateString(s);
+        }
+        case LUA_TTABLE: {
+            // 判断是数组还是对象：1..n 连续整数键视为数组
+            lua_Integer len = 0;
+            lua_pushnil(L);
+            while (lua_next(L, index) != 0) {
+                lua_pop(L, 1);
+                len++;
+            }
+            bool is_array = len > 0;
+            for (lua_Integer i = 1; i <= len; ++i) {
+                lua_rawgeti(L, index, i);
+                bool present = !lua_isnil(L, -1);
+                lua_pop(L, 1);
+                if (!present) {
+                    is_array = false;
+                    break;
+                }
+            }
+            if (len == 0) {
+                return cJSON_CreateObject();
+            }
+            if (is_array) {
+                cJSON* arr = cJSON_CreateArray();
+                for (lua_Integer i = 1; i <= len; ++i) {
+                    lua_rawgeti(L, index, i);
+                    cJSON_AddItemToArray(arr, ToCJson(L, -1));
+                    lua_pop(L, 1);
+                }
+                return arr;
+            }
+            cJSON* obj = cJSON_CreateObject();
+            lua_pushnil(L);
+            while (lua_next(L, index) != 0) {
+                if (lua_type(L, -2) == LUA_TSTRING) {
+                    const char* key = lua_tostring(L, -2);
+                    cJSON_AddItemToObject(obj, key, ToCJson(L, -1));
+                }
+                lua_pop(L, 1);
+            }
+            return obj;
+        }
+        default:
+            return cJSON_CreateNull();
+    }
+}
+
+std::string SerializeCJson(cJSON* item, bool formatted = false) {
+    if (item == nullptr) {
+        return {};
+    }
+    char* text = formatted ? cJSON_Print(item) : cJSON_PrintUnformatted(item);
+    std::string out = text != nullptr ? text : "";
+    if (text != nullptr) {
+        cJSON_free(text);
+    }
+    cJSON_Delete(item);
+    return out;
+}
+
+// ---------------- sys ----------------
+
+int l_sys_log(lua_State* L) {
+    const char* msg = luaL_checkstring(L, 1);
+    const char* level = luaL_optstring(L, 2, "i");
+    if (level[0] == 'e') {
+        ESP_LOGE("AgentScript", "%s", msg);
+    } else if (level[0] == 'w') {
+        ESP_LOGW("AgentScript", "%s", msg);
+    } else if (level[0] == 'd') {
+        ESP_LOGD("AgentScript", "%s", msg);
+    } else {
+        ESP_LOGI("AgentScript", "%s", msg);
+    }
+    return 0;
+}
+
+int l_sys_reboot(lua_State* L) {
+    ESP_LOGW(TAG, "agent requested reboot");
+    lua_pushboolean(L, 1);
+    esp_restart();
+    return 1;
+}
+
+int l_sys_delay(lua_State* L) {
+    int ms = static_cast<int>(luaL_checkinteger(L, 1));
+    if (ms > 0 && ms <= 60000) {
+        vTaskDelay(pdMS_TO_TICKS(ms));
+    }
+    return 0;
+}
+
+int l_sys_info(lua_State* L) {
+    lua_newtable(L);
+    esp_chip_info_t chip;
+    esp_chip_info(&chip);
+    lua_pushinteger(L, chip.model);
+    lua_setfield(L, -2, "chip_model");
+    lua_pushinteger(L, chip.cores);
+    lua_setfield(L, -2, "cores");
+    lua_pushinteger(L, chip.revision);
+    lua_setfield(L, -2, "revision");
+    lua_pushinteger(L, static_cast<lua_Integer>(esp_get_free_heap_size()));
+    lua_setfield(L, -2, "free_heap");
+    lua_pushinteger(L, static_cast<lua_Integer>(esp_get_minimum_free_heap_size()));
+    lua_setfield(L, -2, "min_free_heap");
+#if CONFIG_SPIRAM
+    lua_pushinteger(L, static_cast<lua_Integer>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
+    lua_setfield(L, -2, "free_psram");
+#endif
+    lua_pushinteger(L, static_cast<lua_Integer>(Engine().memory_used()));
+    lua_setfield(L, -2, "lua_heap");
+    lua_pushinteger(L, static_cast<lua_Integer>(esp_timer_get_time() / 1000000));
+    lua_setfield(L, -2, "uptime_s");
+    lua_pushstring(L, "lua 5.4");
+    lua_setfield(L, -2, "lua_version");
+    return 1;
+}
+
+int l_sys_filesystem(lua_State* L) {    size_t used = 0, total = 0;
+    AgentFs::GetInstance().Usage(&used, &total);
+    lua_newtable(L);
+    lua_pushinteger(L, static_cast<lua_Integer>(used));
+    lua_setfield(L, -2, "used");
+    lua_pushinteger(L, static_cast<lua_Integer>(total));
+    lua_setfield(L, -2, "total");
+    lua_pushboolean(L, AgentFs::GetInstance().IsPersistent());
+    lua_setfield(L, -2, "persistent");
+    return 1;
+}
+
+// 插件开机自启是开发者级能力：编译期开关决定，运行时不可改。
+int l_sys_mod_autostart(lua_State* L) {
+#ifdef CONFIG_AGENT_MOD_ALLOW_AUTOSTART
+    lua_pushboolean(L, 1);
+#else
+    lua_pushboolean(L, 0);
+#endif
+    return 1;
+}
+
+int l_ui_size(lua_State* L) {
+    int w = 0, h = 0;
+    AgentUI::GetInstance().ScreenSize(&w, &h);
+    lua_newtable(L);
+    lua_pushinteger(L, w);
+    lua_setfield(L, -2, "width");
+    lua_pushinteger(L, h);
+    lua_setfield(L, -2, "height");
+    return 1;
+}
+
+// ---------------- fs ----------------
+
+int l_fs_read(lua_State* L) {
+    const char* path = luaL_checkstring(L, 1);
+    std::string data;
+    if (!AgentFs::GetInstance().ReadFile(path, &data)) {
+        PushError(L, std::string("cannot read ") + path);
+        return 2;
+    }
+    lua_pushlstring(L, data.data(), data.size());
+    return 1;
+}
+
+int l_fs_write(lua_State* L) {
+    const char* path = luaL_checkstring(L, 1);
+    size_t len = 0;
+    const char* data = luaL_checklstring(L, 2, &len);
+    bool ok = AgentFs::GetInstance().WriteFile(path, std::string(data, len));
+    lua_pushboolean(L, ok);
+    if (!ok) {
+        lua_pushstring(L, "write failed");
+        return 2;
+    }
+    return 1;
+}
+
+int l_fs_append(lua_State* L) {
+    const char* path = luaL_checkstring(L, 1);
+    size_t len = 0;
+    const char* data = luaL_checklstring(L, 2, &len);
+    lua_pushboolean(L, AgentFs::GetInstance().AppendFile(path, std::string(data, len)));
+    return 1;
+}
+
+int l_fs_list(lua_State* L) {
+    const char* path = luaL_optstring(L, 1, "/");
+    auto items = AgentFs::GetInstance().List(path);
+    lua_newtable(L);
+    int i = 1;
+    for (const auto& name : items) {
+        lua_pushstring(L, name.c_str());
+        lua_rawseti(L, -2, i++);
+    }
+    return 1;
+}
+
+int l_fs_exists(lua_State* L) {
+    lua_pushboolean(L, AgentFs::GetInstance().Exists(luaL_checkstring(L, 1)));
+    return 1;
+}
+
+int l_fs_isdir(lua_State* L) {
+    lua_pushboolean(L, AgentFs::GetInstance().IsDir(luaL_checkstring(L, 1)));
+    return 1;
+}
+
+int l_fs_remove(lua_State* L) {
+    lua_pushboolean(L, AgentFs::GetInstance().Remove(luaL_checkstring(L, 1)));
+    return 1;
+}
+
+int l_fs_mkdir(lua_State* L) {
+    lua_pushboolean(L, AgentFs::GetInstance().Mkdirs(luaL_checkstring(L, 1)));
+    return 1;
+}
+
+int l_fs_size(lua_State* L) {
+    lua_pushinteger(L, static_cast<lua_Integer>(AgentFs::GetInstance().Size(luaL_checkstring(L, 1))));
+    return 1;
+}
+
+// ---------------- ui ----------------
+
+int l_ui_status(lua_State* L) {
+    AgentUI::GetInstance().Status(luaL_checkstring(L, 1));
+    return 0;
+}
+
+int l_ui_notify(lua_State* L) {
+    const char* text = luaL_checkstring(L, 1);
+    int duration = static_cast<int>(luaL_optinteger(L, 2, 3000));
+    AgentUI::GetInstance().Notify(text, duration);
+    return 0;
+}
+
+int l_ui_message(lua_State* L) {
+    const char* role = luaL_optstring(L, 1, "assistant");
+    const char* text = luaL_checkstring(L, 2);
+    AgentUI::GetInstance().Message(role, text);
+    return 0;
+}
+
+int l_ui_emotion(lua_State* L) {
+    lua_pushboolean(L, AgentUI::GetInstance().Emotion(luaL_checkstring(L, 1)));
+    return 1;
+}
+
+int l_ui_clear(lua_State* L) {
+    AgentUI::GetInstance().ClearMessages();
+    return 0;
+}
+
+int l_ui_begin(lua_State* L) {
+    int w = static_cast<int>(luaL_optinteger(L, 1, 0));
+    int h = static_cast<int>(luaL_optinteger(L, 2, 0));
+    lua_pushboolean(L, AgentUI::GetInstance().BeginCanvas(w, h));
+    return 1;
+}
+
+int l_ui_finish(lua_State* L) {
+    AgentUI::GetInstance().EndCanvas();
+    return 0;
+}
+
+int l_ui_fill(lua_State* L) {
+    AgentUI::GetInstance().Clear(static_cast<int>(luaL_checkinteger(L, 1)));
+    return 0;
+}
+
+int l_ui_pixel(lua_State* L) {
+    AgentUI::GetInstance().Pixel(static_cast<int>(luaL_checkinteger(L, 1)),
+                                 static_cast<int>(luaL_checkinteger(L, 2)),
+                                 static_cast<int>(luaL_checkinteger(L, 3)));
+    return 0;
+}
+
+int l_ui_rect(lua_State* L) {
+    bool filled = lua_isnoneornil(L, 6) ? true : lua_toboolean(L, 6);
+    AgentUI::GetInstance().Rect(static_cast<int>(luaL_checkinteger(L, 1)),
+                                static_cast<int>(luaL_checkinteger(L, 2)),
+                                static_cast<int>(luaL_checkinteger(L, 3)),
+                                static_cast<int>(luaL_checkinteger(L, 4)),
+                                static_cast<int>(luaL_checkinteger(L, 5)), filled);
+    return 0;
+}
+
+int l_ui_text(lua_State* L) {
+    AgentUI::GetInstance().Text(static_cast<int>(luaL_checkinteger(L, 1)),
+                                static_cast<int>(luaL_checkinteger(L, 2)),
+                                luaL_checkstring(L, 3),
+                                static_cast<int>(luaL_optinteger(L, 4, 0xFFFFFF)),
+                                static_cast<int>(luaL_optinteger(L, 5, 0)));
+    return 0;
+}
+
+int l_ui_flush(lua_State* L) {
+    AgentUI::GetInstance().Flush();
+    return 0;
+}
+
+int l_ui_bind_button(lua_State* L) {
+    const char* role = luaL_checkstring(L, 1);
+    if (!lua_isfunction(L, 2)) {
+        PushError(L, "handler must be a function");
+        return 2;
+    }
+    // 在 registry 里保存回调，C 侧按键派发时再取出来调用。
+    lua_pushvalue(L, 2);
+    int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    AgentUI::GetInstance().BindButton(role, [L, ref](AgentUI::ButtonEvent event) -> bool {
+        lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
+        const char* name = "click";
+        switch (event) {
+            case AgentUI::ButtonEvent::kPressDown:
+                name = "down";
+                break;
+            case AgentUI::ButtonEvent::kPressUp:
+                name = "up";
+                break;
+            case AgentUI::ButtonEvent::kClick:
+                name = "click";
+                break;
+            case AgentUI::ButtonEvent::kLongPress:
+                name = "long";
+                break;
+            case AgentUI::ButtonEvent::kDoubleClick:
+                name = "double";
+                break;
+        }
+        lua_pushstring(L, name);
+        if (lua_pcall(L, 1, 1, 0) != LUA_OK) {
+            const char* err = lua_tostring(L, -1);
+            ESP_LOGE(TAG, "button handler error: %s", err != nullptr ? err : "?");
+            lua_pop(L, 1);
+            return true;
+        }
+        bool consumed = lua_isnil(L, -1) ? false : lua_toboolean(L, -1);
+        lua_pop(L, 1);
+        return consumed;
+    });
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+int l_ui_unbind_button(lua_State* L) {
+    AgentUI::GetInstance().UnbindButton(luaL_checkstring(L, 1));
+    return 0;
+}
+
+// ---------------- gpio ----------------
+
+int l_gpio_mode(lua_State* L) {
+    int pin = static_cast<int>(luaL_checkinteger(L, 1));
+    const char* mode = luaL_optstring(L, 2, "in");
+    if (pin < 0 || pin >= GPIO_NUM_MAX) {
+        PushError(L, "invalid pin");
+        return 2;
+    }
+    gpio_config_t cfg = {};
+    cfg.pin_bit_mask = 1ULL << pin;
+    cfg.intr_type = GPIO_INTR_DISABLE;
+    if (strcmp(mode, "out") == 0) {
+        cfg.mode = GPIO_MODE_OUTPUT;
+    } else if (strcmp(mode, "in_pullup") == 0) {
+        cfg.mode = GPIO_MODE_INPUT;
+        cfg.pull_up_en = GPIO_PULLUP_ENABLE;
+    } else {
+        cfg.mode = GPIO_MODE_INPUT;
+    }
+    esp_err_t err = gpio_config(&cfg);
+    lua_pushboolean(L, err == ESP_OK);
+    return 1;
+}
+
+int l_gpio_write(lua_State* L) {
+    int pin = static_cast<int>(luaL_checkinteger(L, 1));
+    int level = static_cast<int>(luaL_checkinteger(L, 2));
+    if (pin < 0 || pin >= GPIO_NUM_MAX) {
+        PushError(L, "invalid pin");
+        return 2;
+    }
+    gpio_set_level(static_cast<gpio_num_t>(pin), level ? 1 : 0);
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+int l_gpio_read(lua_State* L) {
+    int pin = static_cast<int>(luaL_checkinteger(L, 1));
+    if (pin < 0 || pin >= GPIO_NUM_MAX) {
+        PushError(L, "invalid pin");
+        return 2;
+    }
+    lua_pushinteger(L, gpio_get_level(static_cast<gpio_num_t>(pin)));
+    return 1;
+}
+
+// 扫描：把可读的引脚过一遍，返回 pin -> level 的表。
+// 只做"能读就读"，不去改任何引脚的方向（避免打断正在用的外设）。
+int l_gpio_scan(lua_State* L) {
+    lua_newtable(L);
+    lua_newtable(L);  // levels
+    for (int pin = 0; pin < GPIO_NUM_MAX; ++pin) {
+        if (!GPIO_IS_VALID_GPIO(pin)) {
+            continue;
+        }
+        lua_pushinteger(L, gpio_get_level(static_cast<gpio_num_t>(pin)));
+        lua_setfield(L, -2, std::to_string(pin).c_str());
+    }
+    lua_setfield(L, -2, "levels");
+
+    lua_newtable(L);  // usage：哪些引脚已经被占用（按 board 的已知 BUS 判断太细，这里给前端能力占位）
+    lua_pushstring(L, "0..GPIO_NUM_MAX");
+    lua_setfield(L, -2, "range");
+    lua_setfield(L, -2, "pins");
+    return 1;
+}
+
+// ---------------- net ----------------
+
+int l_net_dns(lua_State* L) {
+    const char* host = luaL_checkstring(L, 1);
+    struct addrinfo hints = {};
+    hints.ai_family = AF_INET;
+    struct addrinfo* res = nullptr;
+    int err = getaddrinfo(host, nullptr, &hints, &res);
+    if (err != 0 || res == nullptr) {
+        PushError(L, std::string("dns failed: ") + host);
+        return 2;
+    }
+    char ip[INET_ADDRSTRLEN] = {0};
+    auto* addr = reinterpret_cast<struct sockaddr_in*>(res->ai_addr);
+    inet_ntop(AF_INET, &addr->sin_addr, ip, sizeof(ip));
+    freeaddrinfo(res);
+    lua_pushstring(L, ip);
+    return 1;
+}
+
+// TCP 连通性探测：等价于 shell 里的 ping，但走的是设备真的能用的 lwIP socket。
+int l_net_probe(lua_State* L) {
+    const char* host = luaL_checkstring(L, 1);
+    int port = static_cast<int>(luaL_optinteger(L, 2, 80));
+    int timeout_ms = static_cast<int>(luaL_optinteger(L, 3, 3000));
+
+    struct addrinfo hints = {};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* res = nullptr;
+    if (getaddrinfo(host, nullptr, &hints, &res) != 0 || res == nullptr) {
+        PushError(L, "dns failed");
+        return 2;
+    }
+    struct sockaddr_in addr = *reinterpret_cast<struct sockaddr_in*>(res->ai_addr);
+    freeaddrinfo(res);
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        PushError(L, "socket failed");
+        return 2;
+    }
+    struct timeval tv = {timeout_ms / 1000, (timeout_ms % 1000) * 1000};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    lua_newtable(L);
+    int64_t start = esp_timer_get_time();
+    int rc = connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr));
+    int64_t cost_ms = (esp_timer_get_time() - start) / 1000;
+    close(fd);
+
+    lua_pushboolean(L, rc == 0);
+    lua_setfield(L, -2, "ok");
+    lua_pushinteger(L, static_cast<lua_Integer>(cost_ms));
+    lua_setfield(L, -2, "ms");
+    lua_pushinteger(L, port);
+    lua_setfield(L, -2, "port");
+    return 1;
+}
+
+// HTTP：GET/POST，返回 {status=, body=}
+struct HttpCollector {
+    std::string body;
+};
+
+esp_err_t HttpEventHandler(esp_http_client_event_t* evt) {
+    auto* collector = static_cast<HttpCollector*>(evt->user_data);
+    if (evt->event_id == HTTP_EVENT_ON_DATA && collector != nullptr && evt->data != nullptr) {
+        if (collector->body.size() < 32 * 1024) {
+            collector->body.append(static_cast<const char*>(evt->data),
+                                   static_cast<size_t>(evt->data_len));
+        }
+    }
+    return ESP_OK;
+}
+
+int l_net_http(lua_State* L) {
+    const char* url = luaL_checkstring(L, 1);
+    const char* method = luaL_optstring(L, 2, "GET");
+    const char* body = luaL_optstring(L, 3, "");
+
+    HttpCollector collector;
+    esp_http_client_config_t config = {};
+    config.url = url;
+    config.timeout_ms = 8000;
+    config.disable_auto_redirect = false;
+    config.event_handler = HttpEventHandler;
+    config.user_data = &collector;
+
+    esp_http_client_handle_t client = esp_http_client_init(&config);
+    if (client == nullptr) {
+        PushError(L, "http init failed");
+        return 2;
+    }
+    if (strcmp(method, "POST") == 0) {
+        esp_http_client_set_method(client, HTTP_METHOD_POST);
+        esp_http_client_set_header(client, "Content-Type", "application/json");
+        esp_http_client_set_post_field(client, body, static_cast<int>(strlen(body)));
+    }
+
+    esp_err_t err = esp_http_client_perform(client);
+    int status = esp_http_client_get_status_code(client);
+    esp_http_client_cleanup(client);
+
+    if (err != ESP_OK) {
+        PushError(L, std::string("http failed: ") + esp_err_to_name(err));
+        return 2;
+    }
+
+    lua_newtable(L);
+    lua_pushinteger(L, status);
+    lua_setfield(L, -2, "status");
+    lua_pushlstring(L, collector.body.data(), collector.body.size());
+    lua_setfield(L, -2, "body");
+    return 1;
+}
+
+// ---------------- mcp ----------------
+
+int l_mcp_list(lua_State* L) {
+    std::string json = McpServer::GetInstance().ToolsJson();
+    cJSON* arr = cJSON_Parse(json.c_str());
+    PushCJson(L, arr);
+    cJSON_Delete(arr);
+    return 1;
+}
+
+int l_mcp_call(lua_State* L) {
+    const char* name = luaL_checkstring(L, 1);
+    cJSON* args = nullptr;
+    if (lua_istable(L, 2)) {
+        args = ToCJson(L, 2);
+    }
+    auto result = McpServer::GetInstance().CallTool(name, args);
+    if (args != nullptr) {
+        cJSON_Delete(args);
+    }
+    if (!result) {
+        PushError(L, result.error());
+        return 2;
+    }
+    lua_pushlstring(L, result->data(), result->size());
+    return 1;
+}
+
+// ---------------- json ----------------
+
+int l_json_encode(lua_State* L) {
+    cJSON* item = ToCJson(L, 1);
+    std::string text = SerializeCJson(item, false);
+    lua_pushlstring(L, text.data(), text.size());
+    return 1;
+}
+
+int l_json_decode(lua_State* L) {
+    size_t len = 0;
+    const char* text = luaL_checklstring(L, 1, &len);
+    cJSON* item = cJSON_ParseWithLength(text, len);
+    if (item == nullptr) {
+        PushError(L, "invalid json");
+        return 2;
+    }
+    PushCJson(L, item);
+    cJSON_Delete(item);
+    return 1;
+}
+
+// ---------------- agent ----------------
+
+// 在同一 VM 内执行一段代码（不走队列，避免自我死锁）
+int l_agent_exec(lua_State* L) {
+    size_t len = 0;
+    const char* code = luaL_checklstring(L, 1, &len);
+    const char* name = luaL_optstring(L, 2, "=<inline>");
+    int base = lua_gettop(L);
+    if (luaL_loadbufferx(L, code, len, name, "t") != LUA_OK) {
+        return lua_error(L);
+    }
+    if (lua_pcall(L, 0, LUA_MULTRET, 0) != LUA_OK) {
+        return lua_error(L);
+    }
+    // 把 chunk 的返回值原样带回（最多取一个）
+    int results = lua_gettop(L) - base;
+    if (results <= 0) {
+        lua_pushboolean(L, 1);
+        return 1;
+    }
+    return 1;
+}
+
+void Register(lua_State* L, const char* name, lua_CFunction fn) {
+    lua_pushcfunction(L, fn);
+    lua_setglobal(L, name);
+}
+
+}  // namespace
+
+// LuaEngine 的绑定安装：三个全局库 + 一个 agent 表
+void LuaEngine::InstallBindings() {
+    lua_State* L = LS();
+
+    static const luaL_Reg sys_fns[] = {
+        {"log", l_sys_log},
+        {"reboot", l_sys_reboot},
+        {"delay", l_sys_delay},
+        {"info", l_sys_info},
+        {"filesystem", l_sys_filesystem},
+        {"mod_autostart_enabled", l_sys_mod_autostart},
+        {nullptr, nullptr},
+    };
+    static const luaL_Reg fs_fns[] = {
+        {"read", l_fs_read},
+        {"write", l_fs_write},
+        {"append", l_fs_append},
+        {"list", l_fs_list},
+        {"exists", l_fs_exists},
+        {"isdir", l_fs_isdir},
+        {"remove", l_fs_remove},
+        {"mkdir", l_fs_mkdir},
+        {"size", l_fs_size},
+        {nullptr, nullptr},
+    };
+    static const luaL_Reg ui_fns[] = {
+        {"status", l_ui_status},
+        {"notify", l_ui_notify},
+        {"message", l_ui_message},
+        {"emotion", l_ui_emotion},
+        {"clear", l_ui_clear},
+        {"begin", l_ui_begin},
+        {"finish", l_ui_finish},
+        {"fill", l_ui_fill},
+        {"pixel", l_ui_pixel},
+        {"rect", l_ui_rect},
+        {"text", l_ui_text},
+        {"flush", l_ui_flush},
+        {"size", l_ui_size},
+        {"bind_button", l_ui_bind_button},
+        {"unbind_button", l_ui_unbind_button},
+        {nullptr, nullptr},
+    };
+    static const luaL_Reg gpio_fns[] = {
+        {"mode", l_gpio_mode},
+        {"write", l_gpio_write},
+        {"read", l_gpio_read},
+        {"scan", l_gpio_scan},
+        {nullptr, nullptr},
+    };
+    static const luaL_Reg net_fns[] = {
+        {"http", l_net_http},
+        {"probe", l_net_probe},
+        {"dns", l_net_dns},
+        {nullptr, nullptr},
+    };
+    static const luaL_Reg mcp_fns[] = {
+        {"list", l_mcp_list},
+        {"call", l_mcp_call},
+        {nullptr, nullptr},
+    };
+    static const luaL_Reg json_fns[] = {
+        {"encode", l_json_encode},
+        {"decode", l_json_decode},
+        {nullptr, nullptr},
+    };
+
+    luaL_newlib(L, sys_fns);
+    lua_setglobal(L, "sys");
+    luaL_newlib(L, fs_fns);
+    lua_setglobal(L, "fs");
+    luaL_newlib(L, ui_fns);
+    lua_setglobal(L, "ui");
+    luaL_newlib(L, gpio_fns);
+    lua_setglobal(L, "gpio");
+    luaL_newlib(L, net_fns);
+    lua_setglobal(L, "net");
+    luaL_newlib(L, mcp_fns);
+    lua_setglobal(L, "mcp");
+    luaL_newlib(L, json_fns);
+    lua_setglobal(L, "json");
+
+    lua_newtable(L);
+    Register(L, "agent_exec", l_agent_exec);
+    lua_getglobal(L, "agent_exec");
+    lua_setfield(L, -2, "exec");
+    lua_setglobal(L, "agent");
+}

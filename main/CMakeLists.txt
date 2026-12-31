@@ -35,6 +35,14 @@ set(SOURCES "audio/audio_codec.cc"
             "protocols/websocket_protocol.cc"
             "mcp_server.cc"
             "mcp_tools.cc"
+            # ---- agent: 内置 Lua 运行时、agent shell、skill / mod 装载 ----
+            "agent/agent.cc"
+            "agent/agent_engine.cc"
+            "agent/agent_fs.cc"
+            "agent/agent_lua_api.cc"
+            "agent/agent_ui.cc"
+            "agent/agent_mcp.cc"
+            "agent/agent_scripts.cc"
             "system_info.cc"
             "application.cc"
             "ota.cc"
@@ -1270,6 +1278,11 @@ idf_component_register(SRCS ${SOURCES}
                         xiaozhi-fonts
                         xiaozhi-wake
                         bundlefs
+                        # ---- agent 依赖 ----
+                        lua
+                        spiffs
+                        esp_http_client
+                        lwip
                         ${MAIN_PRIV_REQUIRES_EXTRA}
                     )
 

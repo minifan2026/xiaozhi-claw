@@ -1,5 +1,8 @@
 tmp/
-components/
+# 本地板级组件默认不入库，但 Lua 运行时与 xiaozhi-wake 是本仓库的一部分
+components/*
+!components/lua/
+!components/xiaozhi-wake/
 managed_components/
 build/
 dist/

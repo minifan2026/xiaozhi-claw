@@ -129,6 +129,12 @@ private:
     }
 
     void InitializeButtons() {
+        // agent：标记三个逻辑按键角色，插件（mod）才能接管它们。
+        // 没有插件接管时，下面注册的原生回调照常执行。
+        volume_up_button_.SetRole("inc");
+        volume_down_button_.SetRole("dec");
+        boot_button_.SetRole("confirm");
+
         boot_button_.OnClick([this]() {
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting) {

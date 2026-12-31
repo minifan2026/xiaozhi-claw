@@ -7,6 +7,7 @@
 #include <button_adc.h>
 #include <button_gpio.h>
 #include <functional>
+#include <string>
 
 class Button {
 public:
@@ -21,7 +22,17 @@ public:
     void OnDoubleClick(std::function<void()> callback);
     void OnMultipleClick(std::function<void()> callback, uint8_t click_count = 3);
 
+    // 逻辑角色：inc（增大）/ dec（减小）/ confirm（确定）/ boot 等。
+    // 设置后，插件（mod）可以通过 agent 的 UI 层接管这个按键；
+    // 没有插件接管时行为完全不变。
+    void SetRole(const char* role) { role_ = role != nullptr ? role : ""; }
+    const std::string& role() const { return role_; }
+
 protected:
+    // 返回 true 表示事件已被 agent 侧接管，原生回调不应再执行
+    bool DispatchAgent(int event);
+
+    std::string role_;
     gpio_num_t gpio_num_;
     button_handle_t button_handle_ = nullptr;
 

@@ -207,3 +207,31 @@ If XiaoZhi is helpful to you, feel free to click Star at the top right of this p
    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=78/xiaozhi-esp32&type=Date" />
  </picture>
 </a>
+
+---
+
+## Branch note: Agent runtime (added in this repository)
+
+This branch keeps all upstream capabilities and adds a **device-side Lua agent runtime**:
+
+- the firmware only carries a Lua 5.4 runtime plus a few native capabilities
+  (`sys / fs / ui / gpio / net / mcp / json`);
+- all system commands, skills and mods live as Lua files in the device workspace `/agent`,
+  so changing them **does not require reflashing**;
+- a mod may repaint the UI and take over the increase / decrease / confirm buttons,
+  and is never auto-started by default (compile-time switch is the only exception);
+- design, Kconfig switches and component specs: [docs/agent.md](docs/agent.md).
+
+### License and AI involvement
+
+- upstream xiaozhi-esp32 code stays under **MIT** (see `LICENSE`);
+- the agent extension code in this repository is licensed under **Apache-2.0**
+  (see `LICENSE-APACHE`);
+- the bundled Lua interpreter is MIT (Lua.org, PUC-Rio);
+- see `NOTICE` for the exact boundaries between the three.
+
+> **Note: the agent extension in this repository (Lua runtime integration and bindings,
+> agent shell, skill / mod framework, UI echo and takeover, documentation) was produced
+> with the help of an AI coding assistant, reviewed by a human and verified by building
+> the firmware.** This statement is recorded to keep provenance clear for future
+> maintenance; the extension is provided "AS IS" under Apache-2.0, without warranty.

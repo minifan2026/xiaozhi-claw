@@ -8,6 +8,7 @@
 #include <freertos/task.h>
 
 #include "application.h"
+#include "agent/agent.h"
 
 #define TAG "main"
 
@@ -25,5 +26,10 @@ extern "C" void app_main(void)
     // Initialize and run the application
     auto& app = Application::GetInstance();
     app.Initialize();
+
+    // 启动 agent 运行时（Lua 虚拟机 + agent shell + skill/mod 装载）。
+    // 放在 Initialize() 之后：此时板级与显示已经就绪，工作区也能挂载。
+    Agent::GetInstance().Initialize();
+
     app.Run();  // This function runs the main event loop and never returns
 }

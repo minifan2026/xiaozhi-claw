@@ -1,0 +1,37 @@
+xiaozhi-agent
+=============
+
+本仓库是 xiaozhi-esp32 的一个分支，在保留全部上游能力的基础上，
+新增了一套"设备侧 Lua Agent 运行时"。仓库里同时存在三份不同来源的代码，
+许可证需要分开对待：
+
+1) 上游 xiaozhi-esp32 及其贡献者代码
+   Copyright (c) 2025 Shenzhen Xinzhi Future Technology Co., Ltd.
+   Copyright (c) 2025 Project Contributors
+   许可证：MIT（全文见 LICENSE）。这部分代码保持原样许可，不因本仓库
+   整体采用 Apache-2.0 而改变。
+
+2) agent 扩展代码（main/agent/、components/lua/CMakeLists.txt 之外的集成、
+   tools/、partitions/v2/*_agent.csv、文档）
+   许可证：Apache License 2.0（全文见 LICENSE-APACHE）。
+
+3) 内置 Lua 解释器（components/lua/src/）
+   Copyright (c) 1994–2024 Lua.org, PUC-Rio
+   许可证：MIT（与上游同款宽松许可），文件内已保留原始版权头。
+
+使用、分发或二次开发本仓库时，请同时保留 LICENSE、LICENSE-APACHE
+与本 NOTICE 三个文件，并在你的产品说明中注明以上来源。
+
+---------------------------------------------------------------------------
+关于 AI 参与开发
+---------------------------------------------------------------------------
+
+本仓库 agent 扩展部分的代码（Lua 运行时移植与绑定、agent shell、
+skill / mod 框架、UI 回显与接管、文档）由 AI 编程助手参与生成，
+并经人工审阅与实机编译验证后提交。
+
+这样声明是为了后续维护与责任边界清晰：
+- 该部分代码按 Apache-2.0 "AS IS" 提供，不附带任何明示或暗示担保；
+- 上游 xiaozhi 代码的版权与许可归属不因 AI 参与而发生变化；
+- 如果你在此基础上继续开发，建议同样在提交信息或文档中注明 AI 参与的
+  范围，方便后来者判断代码来源。

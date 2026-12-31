@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""把 main/agent/scripts/ 下的 Lua 文件内嵌成 C++ 字符串。
+
+为什么不用 idf 的 EMBED_FILES：符号名受路径拼接规则影响，跨 IDF 版本容易踩坑；
+这里显式生成一个 .cc，符号名由我们自己定，构建行为完全可预测。
+
+用法：
+    python tools/embed_scripts.py
+（改动 scripts/ 里的 Lua 后必须重新跑一次，否则固件里还是旧脚本）
+"""
+
+from __future__ import annotations
+
+import pathlib
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+SCRIPTS = ROOT / "main" / "agent" / "scripts"
+OUTPUT = ROOT / "main" / "agent" / "agent_scripts.cc"
+
+# 文件路径 -> C++ 符号名
+MAPPING = {
+    "agent_core.lua": "kAgentCoreLua",
+    "agent_shell.lua": "kAgentShellLua",
+    "skills/sysmon.skill.lua": "kSkillSysmonLua",
+    "mods/console.mod.lua": "kModConsoleLua",
+}
+
+HEADER = """// 本文件由 tools/embed_scripts.py 自动生成，请勿手工修改。
+// 源文件在 main/agent/scripts/ 下。
+
+#include "agent_scripts.h"
+
+"""
+
+
+def main() -> int:
+    parts = [HEADER]
+    for relative, symbol in MAPPING.items():
+        path = SCRIPTS / relative
+        if not path.is_file():
+            print(f"missing script: {path}", file=sys.stderr)
+            return 1
+        content = path.read_text(encoding="utf-8")
+        if ")LUA" in content:
+            print(f"script contains raw-string terminator: {path}", file=sys.stderr)
+            return 1
+        if not content.endswith("\n"):
+            content += "\n"
+        parts.append(f"const char {symbol}[] = R\"LUA({content})LUA\";\n\n")
+
+    OUTPUT.write_text("".join(parts), encoding="utf-8", newline="\n")
+    print(f"wrote {OUTPUT} ({OUTPUT.stat().st_size} bytes)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
