@@ -5,5 +5,6 @@
 
 extern const char kAgentCoreLua[];
 extern const char kAgentShellLua[];
+extern const char kMcpRemoteLua[];
 extern const char kSkillSysmonLua[];
 extern const char kModConsoleLua[];

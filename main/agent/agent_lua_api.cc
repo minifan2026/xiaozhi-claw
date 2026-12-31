@@ -610,11 +610,21 @@ int l_net_http(lua_State* L) {
     const char* url = luaL_checkstring(L, 1);
     const char* method = luaL_optstring(L, 2, "GET");
     const char* body = luaL_optstring(L, 3, "");
+    bool has_headers = lua_istable(L, 4);
+    int timeout_ms = 8000;
+    if (lua_isnumber(L, 5)) {
+        timeout_ms = static_cast<int>(lua_tointeger(L, 5));
+        if (timeout_ms < 1000) {
+            timeout_ms = 1000;
+        } else if (timeout_ms > 60000) {
+            timeout_ms = 60000;
+        }
+    }
 
     HttpCollector collector;
     esp_http_client_config_t config = {};
     config.url = url;
-    config.timeout_ms = 8000;
+    config.timeout_ms = timeout_ms;
     config.disable_auto_redirect = false;
     config.event_handler = HttpEventHandler;
     config.user_data = &collector;
@@ -624,10 +634,34 @@ int l_net_http(lua_State* L) {
         PushError(L, "http init failed");
         return 2;
     }
+
+    // 头表：{"Key" = "Value"}；值可以是字符串或数字
+    if (has_headers) {
+        lua_pushnil(L);
+        while (lua_next(L, 4) != 0) {
+            if (lua_isstring(L, -2) && lua_isstring(L, -1)) {
+                esp_http_client_set_header(client, lua_tostring(L, -2), lua_tostring(L, -1));
+            }
+            lua_pop(L, 1);
+        }
+    }
+
     if (strcmp(method, "POST") == 0) {
         esp_http_client_set_method(client, HTTP_METHOD_POST);
-        esp_http_client_set_header(client, "Content-Type", "application/json");
+        if (!has_headers || lua_getfield(L, 4, "Content-Type") == LUA_TNIL) {
+            esp_http_client_set_header(client, "Content-Type", "application/json");
+        }
+        if (has_headers) {
+            lua_pop(L, 1);
+        }
         esp_http_client_set_post_field(client, body, static_cast<int>(strlen(body)));
+    } else if (strcmp(method, "PUT") == 0) {
+        esp_http_client_set_method(client, HTTP_METHOD_PUT);
+        esp_http_client_set_post_field(client, body, static_cast<int>(strlen(body)));
+    } else if (strcmp(method, "DELETE") != 0) {
+        esp_http_client_set_method(client, HTTP_METHOD_GET);
+    } else {
+        esp_http_client_set_method(client, HTTP_METHOD_DELETE);
     }
 
     esp_err_t err = esp_http_client_perform(client);
@@ -672,6 +706,164 @@ int l_mcp_call(lua_State* L) {
         return 2;
     }
     lua_pushlstring(L, result->data(), result->size());
+    return 1;
+}
+
+// 把 Lua 侧声明的参数规格翻译成 MCP 的 PropertyList。
+// spec: { name = "string|integer|number|boolean", default = 任意值 }
+static bool BuildPropertyList(lua_State* L, int index, PropertyList* out) {
+    if (!lua_istable(L, index)) {
+        return true;  // 没有参数
+    }
+    int n = static_cast<int>(lua_rawlen(L, index));
+    for (int i = 1; i <= n; ++i) {
+        if (lua_rawgeti(L, index, i) != LUA_TTABLE) {
+            lua_pop(L, 1);
+            continue;
+        }
+        if (lua_getfield(L, -1, "name") != LUA_TSTRING) {
+            lua_pop(L, 2);
+            continue;
+        }
+        std::string name = lua_tostring(L, -1);
+        lua_pop(L, 1);
+
+        PropertyType type = kPropertyTypeString;
+        if (lua_getfield(L, -1, "type") == LUA_TSTRING) {
+            std::string t = lua_tostring(L, -1);
+            if (t == "integer") {
+                type = kPropertyTypeInteger;
+            } else if (t == "number") {
+                type = kPropertyTypeNumber;
+            } else if (t == "boolean") {
+                type = kPropertyTypeBoolean;
+            }
+        }
+        lua_pop(L, 1);
+
+        int default_type = lua_getfield(L, -1, "default");
+        if (default_type == LUA_TBOOLEAN) {
+            out->AddProperty(Property(name, type, static_cast<bool>(lua_toboolean(L, -1))));
+        } else if (default_type == LUA_TNUMBER) {
+            if (type == kPropertyTypeInteger) {
+                out->AddProperty(
+                    Property(name, type, static_cast<int>(lua_tointeger(L, -1))));
+            } else {
+                out->AddProperty(Property(name, type, static_cast<double>(lua_tonumber(L, -1))));
+            }
+        } else if (default_type == LUA_TSTRING) {
+            out->AddProperty(Property(name, type, std::string(lua_tostring(L, -1))));
+        } else {
+            out->AddProperty(Property(name, type));
+        }
+        lua_pop(L, 2);  // default + 参数表本身
+    }
+    return true;
+}
+
+// 把 PropertyList 还原成 JSON 对象，交给 Lua 的 handler(args)
+static cJSON* PropertyListToJson(const PropertyList& source) {
+    cJSON* root = cJSON_CreateObject();
+    if (root == nullptr) {
+        return nullptr;
+    }
+    // PropertyList 的 begin/end 只有非 const 版本，这里考一份再遍历
+    PropertyList properties = source;
+    for (const auto& property : properties) {
+        switch (property.type()) {
+            case kPropertyTypeBoolean:
+                cJSON_AddBoolToObject(root, property.name().c_str(),
+                                      property.value<bool>() ? 1 : 0);
+                break;
+            case kPropertyTypeInteger:
+                cJSON_AddNumberToObject(root, property.name().c_str(),
+                                        property.value<int>());
+                break;
+            case kPropertyTypeNumber:
+                cJSON_AddNumberToObject(root, property.name().c_str(),
+                                        property.value<double>());
+                break;
+            case kPropertyTypeString:
+            default:
+                cJSON_AddStringToObject(root, property.name().c_str(),
+                                        property.value<std::string>().c_str());
+                break;
+        }
+    }
+    return root;
+}
+
+// mcp.register(name, spec)
+// spec = { description = "...", params = { {name=,type=,default=}, ... },
+//          handler = function(args) return "文本" end }
+// 注册后的工具对模型可见（名字可以自己起前缀，比如 self.pc.exec），
+// 执行时回到 Lua 里跑 handler，所以工具升级只要换 Lua 文件，不用 OTA。
+int l_mcp_register(lua_State* L) {
+    const char* name = luaL_checkstring(L, 1);
+    luaL_checktype(L, 2, LUA_TTABLE);
+
+    std::string description;
+    if (lua_getfield(L, 2, "description") == LUA_TSTRING) {
+        description = lua_tostring(L, -1);
+    }
+    lua_pop(L, 1);
+
+    if (lua_getfield(L, 2, "handler") != LUA_TFUNCTION) {
+        lua_pop(L, 1);
+        PushError(L, "spec.handler 必须是函数");
+        return 2;
+    }
+    lua_pop(L, 1);
+
+    PropertyList properties;
+    if (lua_getfield(L, 2, "params") == LUA_TTABLE) {
+        BuildPropertyList(L, lua_gettop(L), &properties);
+    }
+    lua_pop(L, 1);
+
+    std::string tool_name = name;
+    McpServer::GetInstance().AddTool(
+        tool_name, description, properties,
+        [tool_name](const PropertyList& values) -> ToolResult {
+            LuaEngine& engine = LuaEngine::GetInstance();
+            if (!engine.started()) {
+                return std::unexpected("lua engine is not running");
+            }
+            if (engine.IsOnLuaTask()) {
+                // 自己调自己：排队等自己必然死锁，直接回错
+                return std::unexpected("dynamic tool cannot be invoked from the lua task; "
+                                       "call the underlying function directly");
+            }
+            cJSON* args = PropertyListToJson(values);
+            if (args == nullptr) {
+                return std::unexpected("failed to build tool arguments");
+            }
+            char* serialized = cJSON_PrintUnformatted(args);
+            cJSON_Delete(args);
+            if (serialized == nullptr) {
+                return std::unexpected("failed to serialize tool arguments");
+            }
+            std::string payload = tool_name + "\n" + serialized;
+            cJSON_free(serialized);
+
+            auto result = engine.CallGlobal("__agent_dyn_mcp_invoke", payload, 25000);
+            if (!result.ok) {
+                return std::unexpected(result.error);
+            }
+            if (result.output.empty()) {
+                return std::string("(done)");
+            }
+            return result.output;
+        });
+
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+int l_mcp_unregister(lua_State* L) {
+    const char* name = luaL_checkstring(L, 1);
+    McpServer::GetInstance().RemoveTool(name);
+    lua_pushboolean(L, 1);
     return 1;
 }
 
@@ -786,6 +978,8 @@ void LuaEngine::InstallBindings() {
     static const luaL_Reg mcp_fns[] = {
         {"list", l_mcp_list},
         {"call", l_mcp_call},
+        {"register", l_mcp_register},
+        {"unregister", l_mcp_unregister},
         {nullptr, nullptr},
     };
     static const luaL_Reg json_fns[] = {

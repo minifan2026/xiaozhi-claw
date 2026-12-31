@@ -47,6 +47,7 @@ function commands.help()
     out("组件   skill ls | skill run <name> [json] | skill reload")
     out("       mod ls | mod load <name> | mod run <name> | mod stop | mod reload")
     out("MCP    mcp ls | mcp call <tool> [json]")
+    out("远端   remote ls | remote add <名字> <url> [token] | remote connect <名字> | remote call <名字> <工具> [json]")
     out("其它   echo <text> | json <text> | eval <lua code>")
 end
 
@@ -331,6 +332,70 @@ function commands.mcp(args)
         out(result and tostring(result) or ("mcp error: " .. tostring(err)))
     else
         out("usage: mcp ls|call <tool> [json]")
+    end
+end
+
+function commands.remote(args)
+    local sub = args[1]
+    local remote = require_lib("mcp_remote")
+    if sub == "ls" or sub == nil then
+        local rows = remote.list()
+        if #rows == 0 then
+            out("(no remote) 用法: remote add <名字> <url> [token]")
+            return
+        end
+        for _, item in ipairs(rows) do
+            out(string.format("%-10s %-8s %s", item.name, item.attached and "attached" or "offline",
+                item.url))
+            if #item.tools > 0 then
+                out("     tools: " .. table.concat(item.tools, ", "))
+            end
+        end
+    elseif sub == "add" then
+        local name, url, token = args[2], args[3], args[4]
+        if not name or not url then
+            out("usage: remote add <名字> <url> [token]")
+            return
+        end
+        local ok, err = remote.add(name, url, token)
+        out(ok and ("added " .. name) or tostring(err))
+    elseif sub == "rm" then
+        out(args[2] and (remote.remove(args[2]) and "removed" or "not found") or "usage: remote rm <名字>")
+    elseif sub == "connect" then
+        local name = args[2]
+        if not name then
+            out("usage: remote connect <名字>")
+            return
+        end
+        local names, err = remote.connect(name)
+        if not names then
+            out("connect failed: " .. tostring(err))
+        else
+            out(string.format("attached %s (%d tools)", name, #names))
+            out(table.concat(names, "\n"))
+        end
+    elseif sub == "detach" then
+        out(args[2] and ("detached " .. remote.detach(args[2]) .. " tools") or "usage: remote detach <名字>")
+    elseif sub == "call" then
+        local name, tool = args[2], args[3]
+        if not name or not tool then
+            out("usage: remote call <名字> <工具> [json]")
+            return
+        end
+        local payload = table.concat(args, " ", 4)
+        local argv = {}
+        if #payload > 0 then
+            local ok, parsed = pcall(json.decode, payload)
+            if not ok then
+                out("invalid json: " .. tostring(parsed))
+                return
+            end
+            argv = parsed
+        end
+        local text, err = remote.call(name, tool, argv)
+        out(text or ("remote error: " .. tostring(err)))
+    else
+        out("usage: remote ls|add|rm|connect|detach|call")
     end
 end
 

@@ -22,6 +22,7 @@ OUTPUT = ROOT / "main" / "agent" / "agent_scripts.cc"
 MAPPING = {
     "agent_core.lua": "kAgentCoreLua",
     "agent_shell.lua": "kAgentShellLua",
+    "mcp_remote.lua": "kMcpRemoteLua",
     "skills/sysmon.skill.lua": "kSkillSysmonLua",
     "mods/console.mod.lua": "kModConsoleLua",
 }

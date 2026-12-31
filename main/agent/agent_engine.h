@@ -63,6 +63,10 @@ public:
     size_t memory_used() const { return memory_used_.load(); }
     lua_State* state() { return L_; }
 
+    // 当前线程是否就是 Lua 任务。C 回调（例如动态 MCP 工具）靠它判断
+    // 会不会自己调自己：在 Lua 任务里再排队等 Lua 任务，必然死锁。
+    bool IsOnLuaTask() const { return task_ != nullptr && xTaskGetCurrentTaskHandle() == task_; }
+
     // 供 C 绑定使用：print / 日志输出会被捕获成当前作业的返回值
     void AppendCapture(const std::string& text) { capture_ += text; }
     void ClearCapture() { capture_.clear(); }

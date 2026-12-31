@@ -12,7 +12,7 @@
 --   /mods/<名字>.mod.lua       插件，装载后挂在 self.mod[名字]
 --   /lib/*.lua                 公共库，用 require_lib("xxx") 载入
 
-local M = { version = "0.1.0" }
+local M = { version = "0.2.0" }
 
 self = self or {}
 self.skill = self.skill or {}
@@ -69,6 +69,81 @@ function require_lib(name)
     end
     lib_cache[name] = value
     return value
+end
+
+-- ---------------- 动态 MCP 工具 ----------------
+--
+-- 设备本身是 MCP server，工具表在固件里是静态的。这一层让 Lua 在运行时
+-- 往那张表里加工具（mcp.register / mcp.unregister），于是“给设备加一个新
+-- 技能”变成了写一个 Lua 文件 + 热加载，而不是重新 OTA 一版固件。
+--
+-- 调用方向：模型 -> MCP server(C++) -> 这里(C++) -> __agent_dyn_mcp_invoke
+--          -> 注册时给的 handler(args) -> 返回值当文本结果。
+-- handler 必须返回字符串，或返回 table（会转成 JSON 文本）。
+
+local dyn = {}
+M.dyn_mcp = dyn
+
+function M.register_mcp(name, spec)
+    if type(name) ~= "string" or name == "" then
+        return nil, "mcp name required"
+    end
+    if type(spec) ~= "table" or type(spec.handler) ~= "function" then
+        return nil, "spec.handler must be a function"
+    end
+    if dyn[name] ~= nil then
+        mcp.unregister(name)
+    end
+    dyn[name] = { handler = spec.handler, description = spec.description or "" }
+    local ok, err = pcall(mcp.register, name, spec)
+    if not ok then
+        dyn[name] = nil
+        return nil, tostring(err)
+    end
+    return true
+end
+
+function M.unregister_mcp(name)
+    dyn[name] = nil
+    pcall(mcp.unregister, name)
+    return true
+end
+
+-- C 侧调用的桥：payload = "工具名\n参数JSON"
+function __agent_dyn_mcp_invoke(payload)
+    payload = tostring(payload or "")
+    local cut = payload:find("\n", 1, true)
+    local name, args_json
+    if cut then
+        name = payload:sub(1, cut - 1)
+        args_json = payload:sub(cut + 1)
+    else
+        name = payload
+        args_json = "{}"
+    end
+    local entry = dyn[name]
+    if not entry then
+        return "error: dynamic tool not registered: " .. name
+    end
+    local args = {}
+    if args_json and args_json ~= "" then
+        local ok, parsed = pcall(json.decode, args_json)
+        if ok and type(parsed) == "table" then
+            args = parsed
+        end
+    end
+    local ok, result = pcall(entry.handler, args)
+    if not ok then
+        return "error: " .. tostring(result)
+    end
+    if result == nil then
+        return "ok"
+    end
+    if type(result) == "table" then
+        local encoded, err = pcall(json.encode, result)
+        return encoded and tostring(encoded) or tostring(err)
+    end
+    return tostring(result)
 end
 
 -- ---------------- skill ----------------
@@ -237,6 +312,15 @@ function agent_boot()
     sys.log("agent core " .. M.version, "i")
     M.scan_skills()
     M.scan_mods()
+
+    -- 远端 MCP（电脑侧能力）：开机就尝试挂上，失败只记日志，不影响开机
+    local ok, err = pcall(function()
+        local remote = require_lib("mcp_remote")
+        remote.autoload()
+    end)
+    if not ok then
+        sys.log("mcp_remote autoload failed: " .. tostring(err), "w")
+    end
 
     -- skill 可以声明开机要执行的命令
     for name, skill in pairs(self.skill) do

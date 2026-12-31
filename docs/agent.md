@@ -197,3 +197,38 @@ self.agent.shell  {"command": "skill reload"}     # 重新扫描 /skills
 self.agent.shell  {"command": "mod reload"}       # 重新扫描 /mods
 self.agent.shell  {"command": "require agent_shell"}  # 重新加载 /lib 里的模块
 ```
+
+## 远端 MCP：把电脑当成设备的技能集
+
+设备本身是 MCP server（模型调 `self.*`）。`/lib/mcp_remote.lua` 让设备同时当
+MCP client：连上电脑上的 `xiaozhi-pc-mcp`，把对方的工具注册成本机的
+`self.<前缀>.<工具>`。注册走的是运行时动态工具（`mcp.register`），handler 又回到
+Lua，所以**加一个新工具 = 换一个 Lua 文件，不需要 OTA**。
+
+```lua
+-- 底层 API（通常用 shell 就够了）
+local remote = require_lib("mcp_remote")
+remote.add("pc", "http://192.168.1.10:7799/mcp", "令牌")   -- 登记，写 /var/remotes.json
+remote.connect("pc")      -- initialize + tools/list + 注册成 self.pc.*
+remote.call("pc", "pc.exec", { command = "whoami" })     -- 直连一次，不注册也行
+remote.detach("pc")       -- 注销这组工具
+remote.autoload()         -- agent_boot 会自动调用
+```
+
+shell 侧（模型更常用）：
+
+```
+remote add pc http://192.168.1.10:7799/mcp 令牌
+remote connect pc
+remote ls
+remote call pc pc.exec {"command":"whoami"}
+```
+
+命名规则：远端 `pc.exec` → `self.pc.exec`；`pc.fs.read` → `self.pc.fs_read`
+（点转下划线，避免与 `self.` 层级混淆）。
+
+原版小智没有这套库，所以它不走设备侧挂载，直接把
+`http://<电脑IP>:7799/mcp?token=<令牌>` 配成一个 HTTP MCP 接入点即可。
+
+服务端本体单独成库：`xiaozhi-pc-mcp`（纯 Python 标准库，Apache-2.0），
+提供 `pc.exec / pc.fs.* / pc.sys.info / pc.proc.* / pc.screen.* / pc.clip.* / pc.open`。

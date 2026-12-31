@@ -217,6 +217,8 @@
 - 固件只多烧一个 Lua 5.4 运行时和少量原生能力（`sys / fs / ui / gpio / net / mcp / json`）；
 - 系统命令、技能（skill）、插件（mod）全部以 Lua 存放于设备工作区 `/agent`，**改完不用重新编译固件**；
 - 插件可重画界面并接管"增大 / 减小 / 确定"三个按键，默认禁止开机自启（编译期开关例外）；
+- 设备可以**动态注册 MCP 工具**（`mcp.register`），也能把自己接到电脑上的 MCP 服务端
+  （`remote add pc http://<电脑IP>:7799/mcp`），于是模型能直接调 `self.pc.exec` 用电脑干活；
 - 详细设计、编译开关、组件规范见 [docs/agent.md](docs/agent.md)。
 
 ```
