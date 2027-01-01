@@ -222,6 +222,63 @@ This branch keeps all upstream capabilities and adds a **device-side Lua agent r
   and is never auto-started by default (compile-time switch is the only exception);
 - design, Kconfig switches and component specs: [docs/agent.md](docs/agent.md).
 
+### 标准库（v2.4.0 起全量可用）
+
+固件启动时 `luaL_openlibs` 打开全部标准库，再把路径和"设备没有 /bin/sh"这两件事对齐：
+
+| 库 | 状态 | 说明 |
+| --- | --- | --- |
+| `base` | 可用 | 含 `load` / `loadfile` / `dofile` / `require` / `collectgarbage` |
+| `coroutine` | 可用 | `create/resume/yield/status/wrap/close` |
+| `string` | 可用 | 含 `format/gmatch/gsub/pack/unpack/packsize`（5.4 二进制打包同样可用） |
+| `table` | 可用 | 含 `sort/move/pack/unpack/concat` |
+| `math` | 可用 | 含 `tointeger/maxinteger/ult/随机数` |
+| `utf8` | 可用 | `char/codes/codepoint/len/offset`，设备上直接用中文没问题 |
+| `io` | 可用 | `open/read/write/lines` 走 VFS，能直接读写 `/data`、`/runtime`；`popen/tmpfile` 返回 nil + 原因 |
+| `os` | 可用 | `time/date/clock/difftime/remove/rename`；`execute/exit` 明确返回"设备无 shell" |
+| `package` | 可用 | `package.path` 预置 `/runtime/lib`、`/runtime/mod`、`/data/lib`，`require` 直接找本地文件 |
+| `debug` | 可用 | `getinfo/getlocal/sethook/traceback` 等 |
+
+开机日志会打印一行 `stdlib ok: ...`，并首次开机跑一遍**真调用**体检（`string.pack`、`utf8`、
+`coroutine` 协程、`io` 落盘、`os.date`、`require` 路径…），结果写到 `/data/libcheck.txt`；
+shell 里也能随时敲 `libs` 复检。全过的样子：
+
+```
+AgentLua: stdlib ok: string,utf8,package,table,base,debug,math,io,coroutine,os
+AgentStartup: startup 1.3.0 | ... | libs 10/10 | crypto sha256=ok hmac=ok | libcheck all pass
+```
+
+### 原生模块（v2.4.0 起）
+
+- `net.http(url, method, body, headers, timeout)` 与 `net.http(method, url, ...)` 两种写法都收，支持 `HEAD`
+- `net.probe(host, port, timeout)` → `{ok=, ms=, port=}`，lwIP TCP 连接测 RTT；`net.dns(host)` 解析
+- `shell` 里 `ping <host>[:port] [count]`：依次探 80/443/53，打印每个 seq 的毫秒数与命中端口
+- `gpio.mode/write/read/scan` 之外新增 `gpio.toggle/pulse/adc`，并给了一个 `gpio` 工具：
+  `gpio scan` / `gpio read 4` / `gpio high 4` / `gpio low 4` / `gpio toggle 4` / `gpio pulse 4 20000` / `gpio blink 4 3` / `gpio adc 0`
+
+### 接 PC（签名调用，密钥不上线）
+
+设备侧带纯 Lua 的 SHA-256/HMAC（`/runtime/lib/sha256.lua`，启动时用标准测试向量自检），
+所以只要在 shell 里填一次地址和密钥：
+
+```
+pcmcp set http://192.168.1.10:7799/mcp <部署脚本打印的密钥>
+pcmcp health
+pcmcp tools
+pcmcp call pc.exec {"command":"whoami"}
+```
+
+之后每个请求都带 `X-XZ-Ts / X-XZ-Nonce / X-XZ-Sign`，链路上只有签名没有密钥。
+PC 端见 [minifan2026/xiaozhi-claw-pc](https://github.com/minifan2026/xiaozhi-claw-pc)，
+双击 `deploy.bat`（或 `bash deploy.sh`）一键起服务并打印这两个值。
+
+### 脚本播种策略（`/runtime` vs `/sys`）
+
+- `/runtime`（工具、lib、display、shell.lua）：每次开机按内容指纹比对。指纹清单里记的是
+  **我们上次写进去的那份** —— 内容变了且没被改过，就覆盖；名单外（老固件遗留）先备份到
+  `/runtime/cache/seed_backup/` 再覆盖；用户手改过的**永远保留**。
+- `/sys`（提示词、`startup.lua`）：固件持有，内容不一致直接覆盖，agent 不可读不可写。
+
 ### License and AI involvement
 
 - this repository as a whole is released under the **Non-Commercial Reciprocal
