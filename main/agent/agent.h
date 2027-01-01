@@ -31,6 +31,7 @@ public:
 
     // 把内置脚本写到工作区（只在版本变化时覆盖，用户改过的文件不会被踩）
     void EnsureScripts();
+    void RunSelftestOnce();
 
 private:
     Agent() = default;

@@ -35,6 +35,9 @@ MAPPING = {
     "runtime/tools/disp.lua": "kToolDispLua",
     "runtime/tools/mem.lua": "kToolMemLua",
     "runtime/tools/install.lua": "kToolInstallLua",
+    "runtime/tools/snd.lua": "kToolSndLua",
+    "runtime/tools/img.lua": "kToolImgLua",
+    "runtime/tools/selftest.lua": "kToolSelftestLua",
     "sys/prompt.lua": "kSysPromptLua",
 }
 

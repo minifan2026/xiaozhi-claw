@@ -1,5 +1,7 @@
 #include "agent_ui.h"
 
+#include <cstring>
+
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 
@@ -295,6 +297,33 @@ void AgentUI::Flush() {
 #endif
 }
 
+// 裸图贴进 canvas：一次 memcpy，不做解码（解码在 PC 侧做，MCU 只搬像素）
+bool AgentUI::BlitRgb565(const uint8_t* data, int w, int h) {
+#ifdef AGENT_HAVE_LVGL
+    if (data == nullptr || canvas_ == nullptr || canvas_buf_ == nullptr) {
+        return false;
+    }
+    if (w != canvas_w_ || h != canvas_h_) {
+        return false;
+    }
+    Display* display = GetDisplay();
+    if (display == nullptr) {
+        return false;
+    }
+    DisplayLockGuard guard(display);
+    if (!guard) {
+        return false;
+    }
+    memcpy(canvas_buf_, data, static_cast<size_t>(w) * h * 2);
+    lv_obj_invalidate(canvas_);
+    return true;
+#else
+    (void)data;
+    (void)w;
+    (void)h;
+    return false;
+#endif
+}
 void AgentUI::BindButton(const std::string& role, ButtonHandler handler) {
     std::lock_guard<std::mutex> lock(mutex_);
     button_handlers_[role] = std::move(handler);

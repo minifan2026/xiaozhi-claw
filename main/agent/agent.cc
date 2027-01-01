@@ -3,6 +3,7 @@
 #include <esp_log.h>
 
 #include "agent_cache.h"
+#include "agent_engine.h"
 #include "agent_fs.h"
 #include "agent_runtime.h"
 #include "agent_scripts.h"
@@ -11,7 +12,7 @@ static const char* TAG = "Agent";
 
 // 内置脚本版本：改了 scripts/ 下的内容就把它加一，
 // 下次启动会把新版脚本写到工作区（只覆盖内置文件，不碰用户新增的）。
-static const char* kScriptVersion = "0.2.0";
+static const char* kScriptVersion = "0.2.1";
 
 Agent& Agent::GetInstance() {
     static Agent instance;
@@ -70,10 +71,44 @@ void Agent::Initialize() {
     RegisterMcpTools();
     ready_ = true;
 
+#if CONFIG_AGENT_SELFTEST_ENABLE
+    RunSelftestOnce();
+#endif
+
     // 起完了才取消回滚：新固件在此之前死掉，bootloader 会自动回到旧分区
     agent::Runtime::Get().MarkAppValid();
     ESP_LOGI(TAG, "agent ready (runtime=%s)",
              agent::Runtime::Get().Mounted(AGENT_DIR_RUNTIME) ? "spiffs" : "none");
+}
+
+// 首次启动跑一遍 /runtime/tools/selftest.lua，结果直接打到串口。
+// 跑完写 /data/selftest.done，之后不再自动跑（想再跑：shell 里敲 selftest）。
+void Agent::RunSelftestOnce() {
+    if (agent::Runtime::Get().Mounted(AGENT_DIR_DATA)) {
+        FILE* done = fopen("/data/selftest.done", "rb");
+        if (done != nullptr) {
+            fclose(done);
+            ESP_LOGI(TAG, "selftest: already done (rm /data/selftest.done to rerun)");
+            return;
+        }
+    }
+    ESP_LOGI(TAG, "selftest: running /runtime/tools/selftest.lua");
+    auto r = LuaEngine::GetInstance().Exec("sys.exec('/runtime/tools/selftest.lua')",
+                                           "=selftest", 30000);
+    if (!r.ok) {
+        ESP_LOGW(TAG, "selftest failed: %s", r.error.c_str());
+    } else {
+        ESP_LOGI(TAG, "selftest begin");
+        ESP_LOGI(TAG, "%s", r.output.c_str());
+        ESP_LOGI(TAG, "selftest end");
+    }
+    if (r.ok && agent::Runtime::Get().Mounted(AGENT_DIR_DATA)) {
+        FILE* f = fopen("/data/selftest.done", "wb");
+        if (f != nullptr) {
+            fputs("1\n", f);
+            fclose(f);
+        }
+    }
 }
 
 void Agent::EnsureScripts() {

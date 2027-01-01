@@ -1389,6 +1389,14 @@ menu "Agent (Lua runtime + shell)"
     bool "禁用上游 self.upgrade_firmware（v2：官方 OTA 会抹掉 C 底座）"
     default y
 
+    config AGENT_SELFTEST_ENABLE
+    bool "首次启动跑一遍自检（结果打到串口，然后写 /data/selftest.done）"
+    default y
+    help
+      把分区挂载、disp.panel、sys.exec、adapter.apply->ui.mount、audio.tone
+      这些底座能力过一遍，结果一行一条打进串口日志。跑完写 /data/selftest.done，
+      之后不再自动跑；想再跑就 shell 里敲 selftest。
+
     config AGENT_EXT_SD_ENABLE
     bool "把板外 SD 卡挂到 /ext（板外存储）"
     default n

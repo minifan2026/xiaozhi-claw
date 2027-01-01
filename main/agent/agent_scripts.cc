@@ -2178,6 +2178,160 @@ return M
 )LUA";
 const size_t kToolInstallLuaLen = sizeof(kToolInstallLua) - 1;
 
+const char kToolSndLua[] = R"LUA(-- /runtime/tools/snd.lua —— 放声音（走板子自己的 AudioCodec，不另起链路）
+local M = { name = "snd", usage = "snd tone <hz> [ms] | snd vol [0..100] | snd play <file.wav> | snd info" }
+
+function M.run(rest, ctx)
+    local sub = ctx.argv[1] or "info"
+
+    if not audio then return "audio 未编译进固件" end
+
+    if sub == "info" then
+        local ok, info = pcall(audio.info)
+        if not ok then return "audio.info: " .. tostring(info) end
+        return string.format("audio %dHz %dch vol=%d enabled=%s",
+            info.rate, info.channels, info.volume, tostring(info.enabled))
+    end
+
+    if sub == "tone" then
+        local hz = tonumber(ctx.argv[2]) or 440
+        local ms = tonumber(ctx.argv[3]) or 200
+        local ok, res = pcall(audio.tone, hz, ms)
+        if not ok then return "snd tone: " .. tostring(res) end
+        return string.format("tone %dHz %dms (%d 帧)", hz, ms, res)
+    end
+
+    if sub == "vol" then
+        local v = tonumber(ctx.argv[2])
+        local ok, res = pcall(audio.volume, v)
+        if not ok then return "snd vol: " .. tostring(res) end
+        return "volume = " .. tostring(res)
+    end
+
+    if sub == "play" then
+        local path = ctx.argv[2]
+        if not path then return "usage: snd play <file.wav>" end
+        if not rt.fs.exists(path) then return "找不到 " .. path end
+        local ok, res = pcall(audio.play, path)
+        if not ok then return "snd play: " .. tostring(res) end
+        return string.format("played %s (%d 帧)", path, res)
+    end
+
+    return "usage: " .. M.usage
+end
+
+return M
+)LUA";
+const size_t kToolSndLuaLen = sizeof(kToolSndLua) - 1;
+
+const char kToolImgLua[] = R"LUA(-- /runtime/tools/img.lua —— 显示 RGB565 裸图（PC 侧转好，设备只搬像素）
+-- 素材格式：裸 RGB565 小端，或带 8 字节头 "XZIM" + w(2) + h(2)
+local M = { name = "img", usage = "img show <file> [w h] | img off | img info" }
+
+function M.run(rest, ctx)
+    local sub = ctx.argv[1] or "info"
+
+    if sub == "info" then
+        local ok, p = pcall(disp.panel)
+        if not ok then return "disp.panel: " .. tostring(p) end
+        local active = (ui and ui.active and ui.active()) and "已挂布局" or "无布局"
+        return string.format("panel %dx%d (%s), canvas %s", p.w, p.h, tostring(p.name), active)
+    end
+
+    if sub == "off" then
+        if ui and ui.finish then pcall(ui.finish) end
+        return "canvas 已释放"
+    end
+
+    if sub == "show" then
+        local path = ctx.argv[2]
+        if not path then return "usage: img show <file> [w h]" end
+        if not rt.fs.exists(path) then return "找不到 " .. path end
+        local w = tonumber(ctx.argv[3])
+        local h = tonumber(ctx.argv[4])
+        if not w or not h then
+            local ok, p = pcall(disp.panel)
+            if not ok then return "取不到面板尺寸：" .. tostring(p) end
+            w, h = p.w, p.h
+        end
+        if not ui.begin(w, h) then return string.format("ui.begin(%d,%d) 失败：这块屏不支持 canvas 接管", w, h) end
+        local ok, res = pcall(ui.blit, path, w, h)
+        if not ok then return "img show: " .. tostring(res) end
+        if not res then return "img show: 贴图失败（尺寸或数据不对）" end
+        ui.flush()
+        return string.format("shown %s (%dx%d)", path, w, h)
+    end
+
+    return "usage: " .. M.usage
+end
+
+return M
+)LUA";
+const size_t kToolImgLuaLen = sizeof(kToolImgLua) - 1;
+
+const char kToolSelftestLua[] = R"LUA(-- rt.mounted 在有些版本叫 rt.fs.mounted，这里做个薄适配，别让自检自己挂掉
+local function mounted(p)
+    local f = rt.mounted or (rt.fs and rt.fs.mounted)
+    if not f then
+        local okd = rt.fs and rt.fs.exists and rt.fs.exists(p)
+        return okd and p or nil
+    end
+    local ok, v = pcall(f, p)
+    if ok then return v end
+    return nil
+end
+-- /runtime/tools/selftest.lua —— 上板自检：一次把底座过一遍，结果打到串口
+-- 由 C 在首次启动时执行（CONFIG_AGENT_SELFTEST_ENABLE），之后可手动 `selftest` 再跑。
+local out = {}
+local function add(ok, name, detail)
+    out[#out + 1] = string.format("[%s] %s%s", ok and "ok" or "FAIL", name,
+        detail and (" :: " .. tostring(detail)) or "")
+end
+
+-- 1) 分区挂载
+add(mounted("/runtime"), "/runtime mounted")
+add(mounted("/sys"), "/sys mounted")
+add(mounted("/data"), "/data mounted")
+
+-- 2) 面板
+local okp, panel = pcall(disp.panel)
+add(okp, "disp.panel", okp and string.format("%dx%d %s", panel.w, panel.h, tostring(panel.name)) or panel)
+
+-- 3) 运行时脚本能不能读
+add(rt.fs.exists("/runtime/shell.lua"), "shell.lua seeded")
+add(rt.fs.exists("/runtime/tools/ping.lua"), "ping.lua seeded")
+add(rt.fs.exists("/runtime/tools/install.lua"), "install.lua seeded")
+
+-- 4) sys.exec：执行一个小 chunk
+local oke, r = pcall(sys.exec, "/runtime/tools/ping.lua")
+add(oke, "sys.exec(ping.lua)", oke and type(r) or r)
+
+-- 5) 屏幕适配 + 布局挂载
+local oka, applied = pcall(function()
+    local adapter = sys.exec("/runtime/display/adapter.lua")
+    return adapter.apply()
+end)
+add(oka and applied ~= nil, "adapter.apply -> ui.mount", oka and (applied and applied.key) or applied)
+
+-- 6) 声音：一声短哔
+if audio then
+    local oks, frames = pcall(audio.tone, 880, 120)
+    add(oks, "audio.tone(880,120)", oks and frames or frames)
+    local _, info = pcall(audio.info)
+    if info then add(true, "audio.info", string.format("%dHz %dch vol=%d", info.rate, info.channels, info.volume)) end
+else
+    add(false, "audio.*", "no audio bindings")
+end
+
+-- 7) 环回记忆
+local memfn = (rt and rt.mem_add) or _G.__agent_mem_note or function() return "no mem binding" end
+local okm, mres = pcall(memfn, "selftest ran")
+add(okm, "mem", mres)
+
+return table.concat(out, "\n")
+)LUA";
+const size_t kToolSelftestLuaLen = sizeof(kToolSelftestLua) - 1;
+
 const char kSysPromptLua[] = R"LUA(-- /sys/prompt.lua —— 设备侧系统提示词
 -- 形式上是合法 Lua（可通过 luac -p），但 C 只取 [[ ]] 之间的文本注入，不执行它。
 -- agent 不能通过 sys.exec / rt.fs 读取本文件，只能拿 self.sys.prompt 的渲染结果。

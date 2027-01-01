@@ -13,6 +13,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <cstdint>
 #include <string>
 
 #include "sdkconfig.h"
@@ -50,6 +51,8 @@ public:
     void Rect(int x, int y, int w, int h, int color_hex, bool filled = true);
     void Text(int x, int y, const std::string& text, int color_hex, int font_size = 0);
     void Flush();
+    // 直接把 RGB565 裸图贴进 canvas（尺寸必须与 canvas 一致）
+    bool BlitRgb565(const uint8_t* data, int w, int h);
 
     // ---- 按键接管 ----
     void BindButton(const std::string& role, ButtonHandler handler);

@@ -346,3 +346,45 @@ CONFIG_AGENT_EXT_SD_D0_PIN=xx
 > **声明**：本项目的部分代码与文档由 AI 编程助手参与开发，已人工审阅并编译验证。
 
 <!-- 注：本文件是 agent 运行时分支的总入口；docs/agent.md 是 v1 时代的详细设计留档。 -->
+
+## 12. 多媒体的 Lua 绑定（v2.2）
+
+MCU 只当搬运工，解码全放 PC 侧：设备上不跑 JPEG/PNG 解码器，也不合成乐谱。
+
+- `audio.tone(freq, ms[, vol])` — 正弦音，直接喂 codec（跑自检时能听见"嘀"）。
+- `audio.play(path)` — 播 16-bit PCM WAV（支持 16k/24k/44.1k，代码内部线性重采样到 codec 输出率）。WAV 就是 PD 里搬过来的文件。
+- `audio.volume(0..100)` / `audio.info()` — 音量与当前采样率/通道。
+- `ui.blit(path[, w, h])` — 整屏贴一张 RGB565 图。文件头 8 字节 `XZIM` + u16 w + u16 h，后面跟裸像素；不带头的裸裸数据就得自己给 `w h`。一次 memcpy + invalidate，没有逐像素的分块喷。
+
+配套工具（shell 里直接敲）：
+
+```
+snd beep            # 1kHz 200ms
+snd beep 440 500    # 指定频率/时长
+snd play /data/a.wav
+snd vol 70
+snd info
+snd off             # 音量归零
+
+img show /data/a.xzim        # 尺寸取文件头
+img show /data/a.raw 240 320 # 裸数据得自己给宽高
+img off
+img info
+```
+
+## 13. 首启自检（AGENT_SELFTEST_ENABLE，默认开）
+
+第一次启动会在 MCP 全部注册完之后跑一遍 `/runtime/tools/selftest.lua`，从串口能看到：
+
+```
+agent: selftest begin
+...  [ ok ] partition /runtime ...
+...  [ ok ] disp.panel 240x320
+...  [ ok ] sys.exec rc=0
+...  [ ok ] ui.mount
+...  [ ok ] audio.tone
+...  [ ok ] mem note
+agent: selftest end
+```
+
+跑完写 `/data/selftest.done`，之后不再自动跑（不然每次重启都"嘀"一声）。想再跑：shell 里敲 `selftest`，或者删掉那个文件再重启。关掉这个行为：menuconfig 里 `Agent runtime -> 首次启动跑一遍自检` 取消勾选。

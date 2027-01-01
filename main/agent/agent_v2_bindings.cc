@@ -27,6 +27,7 @@
 #include "agent_engine.h"   // 必须最先：补 LLONG_MAX 并引入 lua 头
 #include "agent_cache.h"
 #include "agent_runtime.h"
+#include "agent_media.h"
 #include "agent_ui.h"
 #include "board.h"
 #include "display.h"
@@ -749,6 +750,7 @@ int OpenV2(lua_State* L) {
     MergeTable(L, "rt", kV2Rt);
     MergeTable(L, "ui", kV2Ui);      // ui.mount / ui.unmount / ui.active
     MergeTable(L, "disp", kV2Disp);  // disp.panel()
+    RegisterMediaBindings(L);        // audio.tone/play/volume/info + ui.blit
     // rt.fs 子表：VFS 直读 /runtime /sys /data
     lua_getglobal(L, "rt");
     luaL_newlib(L, kV2Fs);

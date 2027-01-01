@@ -29,7 +29,7 @@ namespace agent {
 
 static const char* TAG = "agent_rt";
 
-static constexpr const char* kSeedVersion = "2.0.0";
+static constexpr const char* kSeedVersion = "2.2.0";
 
 struct SeedFile {
     const char* path;
@@ -48,6 +48,9 @@ static const SeedFile kSeeds[] = {
     {"/runtime/tools/disp.lua", kToolDispLua, &kToolDispLuaLen},
     {"/runtime/tools/mem.lua", kToolMemLua, &kToolMemLuaLen},
     {"/runtime/tools/install.lua", kToolInstallLua, &kToolInstallLuaLen},
+    {"/runtime/tools/snd.lua", kToolSndLua, &kToolSndLuaLen},
+    {"/runtime/tools/img.lua", kToolImgLua, &kToolImgLuaLen},
+    {"/runtime/tools/selftest.lua", kToolSelftestLua, &kToolSelftestLuaLen},
 };
 
 Runtime& Runtime::Get() {
@@ -193,7 +196,18 @@ SpaceInfo Runtime::Space(const char* base) const {
 
 bool Runtime::SeedIfNeeded(bool force) {
     if (!mounts_[0].ok) return false;
-    if (!force && PathExists("/runtime/.seed_version")) return false;
+    // 已经有播种过，但版本不同就补一遍：只补缺失的文件，已存在的不动（用户手改的保留）
+    if (!force) {
+        FILE* vf = fopen("/runtime/.seed_version", "rb");
+        if (vf != nullptr) {
+            char buf[32] = {0};
+            size_t n = fread(buf, 1, sizeof(buf) - 1, vf);
+            fclose(vf);
+            buf[n] = '\0';
+            if (strncmp(buf, kSeedVersion, strlen(kSeedVersion)) == 0) return false;
+            ESP_LOGI(TAG, "seed version %s -> %s, topping up", buf, kSeedVersion);
+        }
+    }
 
     int written = 0, skipped = 0;
     for (const auto& s : kSeeds) {
