@@ -31,7 +31,7 @@ namespace agent {
 
 static const char* TAG = "agent_rt";
 
-static constexpr const char* kSeedVersion = "2.4.0";
+static constexpr const char* kSeedVersion = "2.5.0";
 
 struct SeedFile {
     const char* path;
@@ -58,6 +58,38 @@ static const SeedFile kSeeds[] = {
     {"/runtime/tools/pcmcp.lua", kToolPcmcpLua, &kToolPcmcpLuaLen},
     {"/runtime/lib/sha256.lua", kLibSha256Lua, &kLibSha256LuaLen},
     {"/runtime/lib/pcmcp.lua", kLibPcmcpLua, &kLibPcmcpLuaLen},
+    {"/runtime/lib/coreutils.lua", kLibCoreutilsLua, &kLibCoreutilsLuaLen},
+    {"/runtime/shell/smoke.lsh", kShellSmokeLsh, &kShellSmokeLshLen},
+    {"/runtime/tools/echo.lua", kToolEchoLua, &kToolEchoLuaLen},
+    {"/runtime/tools/cp.lua", kToolCpLua, &kToolCpLuaLen},
+    {"/runtime/tools/mv.lua", kToolMvLua, &kToolMvLuaLen},
+    {"/runtime/tools/rm.lua", kToolRmLua, &kToolRmLuaLen},
+    {"/runtime/tools/mkdir.lua", kToolMkdirLua, &kToolMkdirLuaLen},
+    {"/runtime/tools/touch.lua", kToolTouchLua, &kToolTouchLuaLen},
+    {"/runtime/tools/stat.lua", kToolStatLua, &kToolStatLuaLen},
+    {"/runtime/tools/head.lua", kToolHeadLua, &kToolHeadLuaLen},
+    {"/runtime/tools/tail.lua", kToolTailLua, &kToolTailLuaLen},
+    {"/runtime/tools/wc.lua", kToolWcLua, &kToolWcLuaLen},
+    {"/runtime/tools/grep.lua", kToolGrepLua, &kToolGrepLuaLen},
+    {"/runtime/tools/sort.lua", kToolSortLua, &kToolSortLuaLen},
+    {"/runtime/tools/uniq.lua", kToolUniqLua, &kToolUniqLuaLen},
+    {"/runtime/tools/cut.lua", kToolCutLua, &kToolCutLuaLen},
+    {"/runtime/tools/df.lua", kToolDfLua, &kToolDfLuaLen},
+    {"/runtime/tools/du.lua", kToolDuLua, &kToolDuLuaLen},
+    {"/runtime/tools/date.lua", kToolDateLua, &kToolDateLuaLen},
+    {"/runtime/tools/uptime.lua", kToolUptimeLua, &kToolUptimeLuaLen},
+    {"/runtime/tools/sleep.lua", kToolSleepLua, &kToolSleepLuaLen},
+    {"/runtime/tools/hexdump.lua", kToolHexdumpLua, &kToolHexdumpLuaLen},
+    {"/runtime/tools/base64.lua", kToolBase64Lua, &kToolBase64LuaLen},
+    {"/runtime/tools/sha256sum.lua", kToolSha256sumLua, &kToolSha256sumLuaLen},
+    {"/runtime/tools/wget.lua", kToolWgetLua, &kToolWgetLuaLen},
+    {"/runtime/tools/curl.lua", kToolCurlLua, &kToolCurlLuaLen},
+    {"/runtime/tools/which.lua", kToolWhichLua, &kToolWhichLuaLen},
+    {"/runtime/tools/tree.lua", kToolTreeLua, &kToolTreeLuaLen},
+    {"/runtime/tools/find.lua", kToolFindLua, &kToolFindLuaLen},
+    {"/runtime/tools/uname.lua", kToolUnameLua, &kToolUnameLuaLen},
+    {"/runtime/tools/newtool.lua", kToolNewtoolLua, &kToolNewtoolLuaLen},
+    {"/runtime/tools/sh.lua", kToolShLua, &kToolShLuaLen},
 };
 
 Runtime& Runtime::Get() {

@@ -10,7 +10,7 @@
 --
 -- 这样一来：屏驱不再编进固件，换屏只是往 /runtime/display 或 /sys 放一个 Lua；
 -- 同一个镜像只要是 ESP32-S3 就能跑，屏和板子的差异全在这儿消化。
-local M = { version = "1.3.0" }
+local M = { version = "1.4.0" }
 
 -- 标准库自检：__libs_ready 由 C 侧（agent_engine.cc kStdlibSetup）填空，
 -- 这里只负责把结果写进开机日志，方便串口一眼看出缺哪个库。
@@ -154,6 +154,32 @@ function M.libcheck()
         fails > 0 and ("(" .. table.concat(names, ",") .. ")") or "")
 end
 
+-- 首次开机跑一遍 busybox 命令体检（/runtime/shell/smoke.lsh），结果写 /data/shellcheck.txt。
+-- 一条命令失败就停下并把行号写进来；全过才写 .done，跟 libcheck 一个套路。
+function M.shellcheck()
+    if io.open("/data/shellcheck.done", "r") then return "shell skipped" end
+    local shell = rawget(_G, "agent_shell_api")
+    if not shell or type(shell.run) ~= "function" then return "shell unavailable" end
+    local buf = {}
+    local rc = shell.run("sh /runtime/shell/smoke.lsh", function(s) buf[#buf + 1] = tostring(s) end)
+    local text = table.concat(buf, "\n")
+    local f = io.open("/data/shellcheck.txt", "w")
+    if f then
+        f:write(text, "\n")
+        f:close()
+    end
+    if type(rc) == "number" and rc ~= 0 then
+        local where = text:match("sh: ([^\n]+)")
+        return "shell fail: " .. tostring(where or rc)
+    end
+    local done = io.open("/data/shellcheck.done", "w")
+    if done then
+        done:write(os.date("%Y-%m-%d %H:%M:%S"), "\n")
+        done:close()
+    end
+    return "shell ok/" .. tostring(select(2, text:gsub("\n", "")) + 1) .. "l"
+end
+
 function M.run()
     local i = M.sysinfo()
     M.boot_log(string.format(
@@ -163,9 +189,9 @@ function M.run()
     local disp_msg = M.display()
     local libs_msg = libs_report()
     M.boot_log(libs_msg)
-    return string.format("startup %s | chip=%s flash=%sMB psram=%sKB | %s | %s | %s | %s",
+    return string.format("startup %s | chip=%s flash=%sMB psram=%sKB | %s | %s | %s | %s | %s",
         M.version, tostring(i.chip), tostring(i.flash_mb), tostring(i.psram_kb), disp_msg, libs_msg,
-        M.crypto_check(), M.libcheck())
+        M.crypto_check(), M.libcheck(), M.shellcheck())
 end
 
 return M

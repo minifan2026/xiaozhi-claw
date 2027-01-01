@@ -1,0 +1,34 @@
+# /runtime/shell/smoke.lsh —— 命令体检脚本
+# 首次开机由 /sys/startup.lua 自动跑一次（结果写 /data/shellcheck.txt）。
+# 手工复跑： sh smoke
+# 只碰 /data 下的临时文件，跑完自己清干净。
+echo hello > /data/smoke.txt
+echo world >> /data/smoke.txt
+cat /data/smoke.txt
+wc -l /data/smoke.txt
+grep -n hello /data/smoke.txt
+head -n 1 /data/smoke.txt
+tail -n 1 /data/smoke.txt
+sort /data/smoke.txt
+uniq /data/smoke.txt
+cut -d o -f 1 /data/smoke.txt
+stat /data/smoke.txt
+base64 -s hello
+sha256sum -s hello
+hexdump /data/smoke.txt 1 16
+cp /data/smoke.txt /data/smoke2.txt
+mv /data/smoke2.txt /data/smoke3.txt
+mkdir -p /data/a/b
+touch /data/a/b/c
+tree /data/a 2
+find /runtime *.lua
+which ls
+ls /data
+du -s /data
+df
+date
+uptime
+uname
+echo "--- cleanup"
+rm -r /data/a
+rm /data/smoke.txt /data/smoke3.txt

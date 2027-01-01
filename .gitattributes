@@ -4,3 +4,4 @@
 *.py text eol=lf
 *.cc text eol=lf
 *.h text eol=lf
+*.lsh eol=lf

@@ -245,7 +245,7 @@ shell 里也能随时敲 `libs` 复检。全过的样子：
 
 ```
 AgentLua: stdlib ok: string,utf8,package,table,base,debug,math,io,coroutine,os
-AgentStartup: startup 1.3.0 | ... | libs 10/10 | crypto sha256=ok hmac=ok | libcheck all pass
+AgentStartup: startup 1.4.0 | ... | libs 10/10 | crypto sha256=ok hmac=ok | libcheck all pass | shell ok/35l
 ```
 
 ### 原生模块（v2.4.0 起）
@@ -271,6 +271,32 @@ pcmcp call pc.exec {"command":"whoami"}
 之后每个请求都带 `X-XZ-Ts / X-XZ-Nonce / X-XZ-Sign`，链路上只有签名没有密钥。
 PC 端见 [minifan2026/xiaozhi-claw-pc](https://github.com/minifan2026/xiaozhi-claw-pc)，
 双击 `deploy.bat`（或 `bash deploy.sh`）一键起服务并打印这两个值。
+
+### shell：单用户版 busybox（v2.5.0 起）
+
+命令实现只有一份（`/runtime/lib/coreutils.lua`），`/runtime/tools/<name>.lua` 只是四行转发，
+所以**删一个文件就等于删一条命令**，改实现只改一个地方。`help` 列出的就是当前可用的全集：
+
+| 类别 | 命令 |
+| --- | --- |
+| 文件 | `ls` `cat` `cp` `mv` `rm` `mkdir` `touch` `stat` `tree` `find` `du` `df` |
+| 文本 | `echo` `head` `tail` `wc` `grep` `sort` `uniq` `cut` |
+| 编解码 | `hexdump` `base64` `sha256sum` |
+| 系统 | `date` `uptime` `uname` `sleep` `which` `exec` `run` `view` `save` `boot` |
+| 网络 | `ping` `wget` `curl` |
+| 硬件 | `gpio` `disp` `img` `snd` `mem` |
+| Agent | `pcmcp` `libs` `selftest` `install` `upgrade` `newtool` `sh` |
+
+给 agent 留的两个创作入口：
+
+- `newtool <name>` —— 直接在 `/runtime/tools/<name>.lua` 生成骨架（模板里写清 `ctx.out`、
+  `ctx.argv`、返回值的语义），写完 `exec` 里就能用，不用动固件；
+- `sh <file.lsh>` / `sh -e "cmd;cmd"` —— 脚本化：`.lsh` 文件逐行跑，某行非 0 就停在那一行并报行号。
+  `/runtime/shell/smoke.lsh` 就是自带的例子（首次开机自动跑一次，结果写 `/data/shellcheck.txt`）。
+
+> 系统级（`/sys/*`、`/runtime/lib`、`/runtime/core`、`/runtime/display` 适配、`shell.lua` 本体、
+> 屏幕驱动）不在这个范围内：能改 UI 的高级操作**永远**要人手动烧写，agent 自己只能写
+> `/data` 和 `/runtime/{user,tools,skills,mods,shell,cache}`。
 
 ### 脚本播种策略（`/runtime` vs `/sys`）
 

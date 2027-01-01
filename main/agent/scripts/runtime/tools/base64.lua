@@ -1,0 +1,10 @@
+-- /runtime/tools/base64.lua
+-- 薄封装：实现在 /runtime/lib/coreutils.lua，这里只负责把命令名接上。
+local C = require("coreutils")
+local M = { name = "base64", usage = C.usage("base64") }
+
+function M.run(rest, ctx)
+    return C.run("base64", rest, ctx)
+end
+
+return M
