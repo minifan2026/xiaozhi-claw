@@ -38,6 +38,11 @@ MAPPING = {
     "runtime/tools/snd.lua": "kToolSndLua",
     "runtime/tools/img.lua": "kToolImgLua",
     "runtime/tools/selftest.lua": "kToolSelftestLua",
+    "runtime/tools/gpio.lua": "kToolGpioLua",
+    "runtime/tools/libs.lua": "kToolLibsLua",
+    "runtime/tools/pcmcp.lua": "kToolPcmcpLua",
+    "runtime/lib/sha256.lua": "kLibSha256Lua",
+    "runtime/lib/pcmcp.lua": "kLibPcmcpLua",
     "sys/prompt.lua": "kSysPromptLua",
     "sys/startup.lua": "kSysStartupLua",
 }

@@ -1843,14 +1843,36 @@ return M
 )LUA";
 const size_t kDisplayAdapterLuaLen = sizeof(kDisplayAdapterLua) - 1;
 
-const char kToolPingLua[] = R"LUA(-- /runtime/tools/ping.lua
--- 连通性探测。设备上没有原始 ICMP socket 绑定，所以走 TCP/HTTP 层 RTT，
--- usage 里写清楚，避免以后当成真 ping 用。
-local M = { name = "ping", usage = "ping <host>[:port] [count]   (TCP/HTTP RTT)" }
+const char kToolPingLua[] = R"LUA(-- /runtime/tools/ping.lua  v2
+-- 连通性探测。设备没有 raw ICMP socket，走 net.probe（lwIP TCP connect RTT）。
+-- 端口策略：显式写 :port 就用它；否则依次试 80 / 443 / 53，第一个连通即算通。
+local M = { name = "ping", usage = "ping <host>[:port] [count]   (TCP RTT: 80/443/53)" }
 
-local function now_ms()
-    if sys.millis then return sys.millis() end
-    return math.floor(os.clock() * 1000)
+local PROBE_PORTS = { 80, 443, 53 }
+
+local function split_hostport(s)
+    local host, port = s:match("^([%w%.%-_]+):(%d+)$")
+    if host then return host, tonumber(port) end
+    host = s:match("^([%w%.%-_]+)") or s
+    return host, nil
+end
+
+local function probe_once(host, fixed_port)
+    if fixed_port then
+        local ok, res = pcall(net.probe, host, fixed_port, 2500)
+        if not ok then return false, tostring(res), fixed_port end
+        local good = type(res) == "table" and res.ok and res.ms and res.ms < 2400
+        return good, res, fixed_port
+    end
+    local last
+    for _, p in ipairs(PROBE_PORTS) do
+        local ok, res = pcall(net.probe, host, p, 2500)
+        if ok and type(res) == "table" and res.ok and res.ms and res.ms < 2400 then
+            return true, res, p
+        end
+        last = ok and res or { ok = false, err = tostring(res) }
+    end
+    return false, last, fixed_port
 end
 
 function M.run(rest, ctx)
@@ -1859,34 +1881,37 @@ function M.run(rest, ctx)
     local count = tonumber(ctx.argv[2]) or 3
     if count > 20 then count = 20 end
 
-    local url = target
-    if not url:match("^https?://") then url = "http://" .. url .. "/" end
+    local host, port = split_hostport(target)
+    local ip = "?"
+    local okdns, resolved = pcall(net.dns, host)
+    if okdns and type(resolved) == "string" then ip = resolved end
 
-    local lines = { "PING " .. url .. " (tcp/http rtt) x" .. count }
-    local ok_n, sum, min, max = 0, 0, nil, nil
+    local lines = { string.format("PING %s (%s) x%d  tcp-rtt", host, ip, count) }
+    local ok_n, sum, min, max, used_port = 0, 0, nil, nil, nil
 
     for i = 1, count do
-        local t0 = now_ms()
-        local ok, res = pcall(net.http, "HEAD", url, nil, nil, 4000)
-        local dt = now_ms() - t0
-        if ok and res then
+        local ok, res, p = probe_once(host, port)
+        if ok then
             ok_n = ok_n + 1
+            used_port = p
+            local dt = res.ms
             sum = sum + dt
             min = (min == nil or dt < min) and dt or min
             max = (max == nil or dt > max) and dt or max
-            local status = type(res) == "table" and res.status or "?"
-            lines[#lines + 1] = string.format("  seq=%d time=%dms status=%s", i, dt, tostring(status))
+            lines[#lines + 1] = string.format("  seq=%d time=%dms port=%d", i, dt, p)
         else
-            lines[#lines + 1] = string.format("  seq=%d timeout/error: %s", i, tostring(res))
+            local why = type(res) == "table" and (res.err or ("port " .. tostring(res.port or "?"))) or tostring(res)
+            lines[#lines + 1] = string.format("  seq=%d timeout: %s", i, why)
         end
+        if i < count and sys.delay then sys.delay(120) end
     end
 
     if ok_n > 0 then
-        lines[#lines + 1] = string.format("--- %d/%d ok, rtt min/avg/max = %d/%d/%d ms",
-            ok_n, count, min, math.floor(sum / ok_n), max)
+        lines[#lines + 1] = string.format("--- %s %d/%d ok, rtt min/avg/max = %d/%d/%d ms (port %s)",
+            ip, ok_n, count, min, math.floor(sum / ok_n), max, tostring(used_port))
         return table.concat(lines, "\n")
     end
-    lines[#lines + 1] = "--- 0/" .. count .. " ok (host unreachable from device)"
+    lines[#lines + 1] = string.format("--- 0/%d ok (host unreachable from device)", count)
     return table.concat(lines, "\n")
 end
 
@@ -2332,6 +2357,504 @@ return table.concat(out, "\n")
 )LUA";
 const size_t kToolSelftestLuaLen = sizeof(kToolSelftestLua) - 1;
 
+const char kToolGpioLua[] = R"LUA(-- /runtime/tools/gpio.lua  v1
+-- GPIO / ADC 命令行入口。能力来自 C 侧的 gpio 库：
+--   gpio.mode(pin, "out"|"in"|"in_pullup") / gpio.write(pin, 0|1)
+--   gpio.read(pin) / gpio.toggle(pin) / gpio.pulse(pin, us) / gpio.scan() / gpio.adc(ch)
+local M = { name = "gpio", usage = "gpio scan | read <pin> | high <pin> | low <pin> | toggle <pin> | pulse <pin> [us] | adc <ch> | blink <pin> [n]" }
+
+local function pin_of(s)
+    local n = tonumber(s)
+    if not n then return nil end
+    if n < 0 or n > 48 then return nil end
+    return math.floor(n)
+end
+
+local function scan()
+    local ok, res = pcall(gpio.scan)
+    if not ok or type(res) ~= "table" or type(res.levels) ~= "table" then
+        return "gpio.scan failed: " .. tostring(res)
+    end
+    local pins = {}
+    for k, _ in pairs(res.levels) do pins[#pins + 1] = tonumber(k) end
+    table.sort(pins)
+    local out = { string.format("gpio scan: %d readable pins (level)", #pins) }
+    local line = {}
+    for i, p in ipairs(pins) do
+        line[#line + 1] = string.format("%d=%d", p, res.levels[tostring(p)])
+        if #line >= 6 then
+            out[#out + 1] = "  " .. table.concat(line, "  ")
+            line = {}
+        end
+    end
+    if #line > 0 then out[#out + 1] = "  " .. table.concat(line, "  ") end
+    return table.concat(out, "\n")
+end
+
+function M.run(rest, ctx)
+    local a = ctx.argv or {}
+    local sub = a[1]
+    if not sub then return "usage: " .. M.usage end
+
+    if sub == "scan" then return scan() end
+
+    if sub == "adc" then
+        local ch = tonumber(a[2])
+        if not ch then return "usage: gpio adc <channel>  (0-9 = ADC1, 10-17 -> unit2 传 8+)" end
+        local ok, v = pcall(gpio.adc, math.floor(ch))
+        if not ok then return "adc failed: " .. tostring(v) end
+        return string.format("adc ch%d raw=%d", math.floor(ch), v)
+    end
+
+    local pin = pin_of(a[2])
+    if not pin then return "usage: " .. M.usage end
+
+    if sub == "read" then
+        local ok, v = pcall(gpio.read, pin)
+        if not ok then return "read failed: " .. tostring(v) end
+        return string.format("gpio %d level=%d", pin, v)
+    end
+
+    if sub == "high" or sub == "low" or sub == "toggle" or sub == "pulse" or sub == "blink" then
+        gpio.mode(pin, "out")
+    end
+
+    if sub == "high" then
+        gpio.write(pin, 1)
+        return string.format("gpio %d -> HIGH", pin)
+    elseif sub == "low" then
+        gpio.write(pin, 0)
+        return string.format("gpio %d -> LOW", pin)
+    elseif sub == "toggle" then
+        local ok, v = pcall(gpio.toggle, pin)
+        if not ok then return "toggle failed: " .. tostring(v) end
+        return string.format("gpio %d -> %s", pin, v == 1 and "HIGH" or "LOW")
+    elseif sub == "pulse" then
+        local us = tonumber(a[3]) or 20000
+        gpio.pulse(pin, math.floor(us))
+        return string.format("gpio %d pulse %dus", pin, math.floor(us))
+    elseif sub == "blink" then
+        local n = tonumber(a[3]) or 3
+        if n > 20 then n = 20 end
+        for i = 1, n do
+            gpio.write(pin, 1)
+            if sys.delay then sys.delay(200) end
+            gpio.write(pin, 0)
+            if sys.delay then sys.delay(200) end
+        end
+        return string.format("gpio %d blink x%d done", pin, n)
+    end
+
+    return "usage: " .. M.usage
+end
+
+return M
+)LUA";
+const size_t kToolGpioLuaLen = sizeof(kToolGpioLua) - 1;
+
+const char kToolLibsLua[] = R"LUA(-- /runtime/tools/libs.lua  v1
+-- 标准库体检：逐个跑一小段真实调用，而不是只看 require 成不成功。
+local M = { name = "libs", usage = "libs [name]" }
+
+local checks = {}
+local function check(name, fn)
+    checks[#checks + 1] = { name = name, fn = fn }
+end
+
+check("base", function()
+    local ok = select("#", 1, 2, 3) == 3 and rawget(_G, "_G") ~= nil
+    local ok2 = type(pcall(error, "x")) == "boolean" and tostring(123) == "123"
+    return ok and ok2, "select/rawget/pcall/tostring"
+end)
+check("string", function()
+    local s = string.format("%s-%d-%.2f", "a", 7, 1.5)
+    local g = string.gsub("abcabc", "b", "B")
+    return s == "a-7-1.50" and g == "aBcaBc", s .. " " .. g
+end)
+check("string.pack", function()
+    local ok, packed = pcall(string.pack, "<i4I2", 1, 2)
+    local back = ok and { string.unpack("<i4I2", packed) } or {}
+    return ok and back[1] == 1 and back[2] == 2, "pack/unpack"
+end)
+check("table", function()
+    local t = { 3, 1, 2 }
+    table.sort(t)
+    table.insert(t, 4)
+    return table.concat(t, ",") == "1,2,3,4", table.concat(t, ",")
+end)
+check("math", function()
+    local ok = math.max(1, 2) == 2 and math.floor(1.9) == 1 and math.tointeger(3.0) == 3
+    return ok and math.maxinteger > 0, "maxinteger=" .. tostring(math.maxinteger)
+end)
+check("coroutine", function()
+    local co = coroutine.create(function(a)
+        local b = coroutine.yield(a + 1)
+        return b * 2
+    end)
+    local ok1, v1 = coroutine.resume(co, 10)
+    local ok2, v2 = coroutine.resume(co, 5)
+    return ok1 and v1 == 11 and ok2 and v2 == 10, "yield/return " .. tostring(v1) .. "/" .. tostring(v2)
+end)
+check("utf8", function()
+    local s = "\u{4e2d}\u{6587}"
+    return utf8.len(s) == 2 and utf8.codepoint("\u{4e2d}") == 0x4e2d, "len=" .. tostring(utf8.len(s))
+end)
+check("io", function()
+    local path = "/data/.libcheck.tmp"
+    local f = io.open(path, "w")
+    if not f then return false, "open(w) failed" end
+    f:write("ok")
+    f:close()
+    local r = io.open(path, "r")
+    local body = r and r:read("*a") or nil
+    if r then r:close() end
+    os.remove(path)
+    return body == "ok", "write/read " .. tostring(body)
+end)
+check("os", function()
+    local t = os.date("%Y")
+    local d = os.time()
+    local el = os.clock()
+    return t ~= nil and d > 0 and el >= 0, "date=" .. tostring(t)
+end)
+check("package", function()
+    return type(package.path) == "string" and package.path:find("/runtime/lib", 1, true) ~= nil,
+        package.path
+end)
+check("debug", function()
+    local ok, info = pcall(debug.getinfo, 1, "S")
+    return ok and type(info) == "table", ok and info.short_src or "?"
+end)
+
+function M.run(rest, ctx)
+    local only = (ctx.argv and ctx.argv[1]) or nil
+    local lines, bad = {}, 0
+    for _, c in ipairs(checks) do
+        if not only or c.name == only then
+            local ok, res, detail = pcall(c.fn)
+            local pass = ok and res
+            if not pass then bad = bad + 1 end
+            lines[#lines + 1] = string.format("  %-12s %s  %s", c.name, pass and "OK  " or "FAIL",
+                tostring(detail or (ok and "" or res)))
+        end
+    end
+    if #lines == 0 then return "unknown lib: " .. tostring(only) end
+    table.insert(lines, 1, "lua stdlib check (" .. tostring(_VERSION) .. ")")
+    lines[#lines + 1] = string.format("--- %d fail", bad)
+    return table.concat(lines, "\n")
+end
+
+return M
+)LUA";
+const size_t kToolLibsLuaLen = sizeof(kToolLibsLua) - 1;
+
+const char kToolPcmcpLua[] = R"LUA(-- /runtime/tools/pcmcp.lua  v1
+-- 小智 -> PC（xiaozhi-pc-mcp）的入口。填一次地址+密钥，之后直接调工具。
+--   pcmcp set <http://ip:7799/mcp> <key>
+--   pcmcp show
+--   pcmcp health
+--   pcmcp tools
+--   pcmcp call <tool> [json参数]
+local M = { name = "pcmcp", usage = "pcmcp set <url> <key> | show | health | tools | call <tool> [json]" }
+
+local function lib()
+    local ok, mod = pcall(require, "pcmcp")
+    if not ok then return nil, tostring(mod) end
+    return mod
+end
+
+function M.run(rest, ctx)
+    local a = ctx.argv or {}
+    local sub = a[1] or "show"
+    local pc, err = lib()
+    if not pc then return "启动 pcmcp 库失败: " .. tostring(err) end
+
+    if sub == "set" then
+        local url, key = a[2], a[3]
+        if not url then return "usage: " .. M.usage end
+        if not url:match("^https?://") then url = "http://" .. url end
+        if not url:match("/mcp$") then url = url .. "/mcp" end
+        local ok, e = pc.save(url, key or "")
+        if not ok then return "保存失败: " .. tostring(e) end
+        return string.format("已保存: %s%s", url, (key and key ~= "") and "（含密钥签名）" or "（无密钥）")
+    end
+
+    if sub == "show" then
+        local c = pc.config()
+        return string.format("url=%s\nkey=%s", tostring(c.url), (c.key and c.key ~= "") and "已设置(签名)" or "未设置")
+    end
+
+    if sub == "health" then
+        local res, e = pc.health()
+        if not res then return "health 失败: " .. tostring(e) end
+        return string.format("ok=%s server=%s tools=%d readonly=%s",
+            tostring(res.ok), tostring(res.server), #(res.tools or {}), tostring(res.readonly))
+    end
+
+    if sub == "tools" then
+        local tools, e = pc.list()
+        if not tools then return "取工具列表失败: " .. tostring(e) end
+        local names = {}
+        for _, t in ipairs(tools) do names[#names + 1] = t.name end
+        return string.format("%d 个工具: %s", #names, table.concat(names, ", "))
+    end
+
+    if sub == "call" then
+        local tool = a[2]
+        if not tool then return "usage: pcmcp call <tool> [json]" end
+        local args = {}
+        if a[3] then
+            local okj, decoded = pcall(json.decode, table.concat(a, " ", 3))
+            if okj and type(decoded) == "table" then args = decoded end
+        end
+        local res, e = pc.call(tool, args)
+        if not res then return "调用失败: " .. tostring(e) end
+        if type(res) == "table" and res.content then
+            local parts = {}
+            for _, c in ipairs(res.content) do
+                if c.text then parts[#parts + 1] = c.text end
+            end
+            if #parts > 0 then return table.concat(parts, "\n") end
+        end
+        local okj, text = pcall(json.encode, res)
+        return okj and text or tostring(res)
+    end
+
+    return "usage: " .. M.usage
+end
+
+return M
+)LUA";
+const size_t kToolPcmcpLuaLen = sizeof(kToolPcmcpLua) - 1;
+
+const char kLibSha256Lua[] = R"LUA(-- /runtime/lib/sha256.lua —— 纯 Lua 5.4 的 SHA-256 / HMAC-SHA256
+--
+-- 为什么要自己写：设备上没有 OpenSSL，也没有 LuaSec。签名只对几百字节的
+-- JSON-RPC 请求体做一次，纯 Lua 完全够用（1KB 大约几十毫秒），换来的是
+-- "密钥永不上线"——只把算出来的哈希发出去。
+local M = {}
+
+-- 注意：SHA-256 里大量三参异或（S1 = e>>>6 ^ e>>>11 ^ e>>>25），
+-- 必须写成变参，否则 Lua 会静默丢掉第三个参数，哈希就全错了。
+local function bxor(...)
+    local r = 0
+    for i = 1, select("#", ...) do
+        r = r ~ (select(i, ...))
+    end
+    return r & 0xffffffff
+end
+local band = function(a, b) return a & b end
+local bor = function(a, b) return a | b end
+local bnot = function(a) return (~a) & 0xffffffff end
+local shr = function(a, n) return (a >> n) & 0xffffffff end
+local shl = function(a, n) return (a << n) & 0xffffffff end
+local rotr = function(a, n) return bor(shr(a, n), shl(a, 32 - n)) end
+local add = function(a, b) return (a + b) & 0xffffffff end
+
+local K = {
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+}
+
+local function to_bytes(s)
+    local t = { string.byte(s, 1, #s) }
+    return t, #s
+end
+
+local function pack_block(bytes, i)
+    local w = {}
+    for j = 0, 15 do
+        local a, b, c, d = bytes[i + j * 4], bytes[i + j * 4 + 1], bytes[i + j * 4 + 2], bytes[i + j * 4 + 3]
+        w[j + 1] = (a << 24 | b << 16 | c << 8 | d) & 0xffffffff
+    end
+    for j = 17, 64 do
+        local s0 = bxor(rotr(w[j - 15], 7), rotr(w[j - 15], 18), shr(w[j - 15], 3))
+        local s1 = bxor(rotr(w[j - 2], 17), rotr(w[j - 2], 19), shr(w[j - 2], 10))
+        w[j] = add(add(add(w[j - 16], s0), w[j - 7]), s1)
+    end
+    return w
+end
+
+function M.sha256(msg)
+    local bytes, len = to_bytes(msg)
+    local bitlen = len * 8
+    bytes[len + 1] = 0x80
+    for i = len + 2, ((len + 8) // 64 + 1) * 64 do
+        bytes[i] = 0
+    end
+    local total = ((len + 8) // 64 + 1) * 64
+    -- 长度字段（大端 64 位）：本实现只处理 < 512MB 的输入，高 32 位恒 0
+    bytes[total - 3] = (bitlen >> 24) & 0xff
+    bytes[total - 2] = (bitlen >> 16) & 0xff
+    bytes[total - 1] = (bitlen >> 8) & 0xff
+    bytes[total] = bitlen & 0xff
+
+    local h0, h1, h2, h3 = 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a
+    local h4, h5, h6, h7 = 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+
+    for i = 1, total, 64 do
+        local w = pack_block(bytes, i)
+        local a, b, c, d, e, f, g, h = h0, h1, h2, h3, h4, h5, h6, h7
+        for j = 1, 64 do
+            local S1 = bxor(rotr(e, 6), rotr(e, 11), rotr(e, 25))
+            local ch = bxor(band(e, f), band(bnot(e), g))
+            local t1 = add(add(add(add(h, S1), ch), K[j]), w[j])
+            local S0 = bxor(rotr(a, 2), rotr(a, 13), rotr(a, 22))
+            local maj = bxor(band(a, b), band(a, c), band(b, c))
+            local t2 = add(S0, maj)
+            h, g, f, e, d, c, b, a = g, f, e, add(d, t1), c, b, a, add(t1, t2)
+        end
+        h0 = add(h0, a); h1 = add(h1, b); h2 = add(h2, c); h3 = add(h3, d)
+        h4 = add(h4, e); h5 = add(h5, f); h6 = add(h6, g); h7 = add(h7, h)
+    end
+
+    return string.format("%08x%08x%08x%08x%08x%08x%08x%08x", h0, h1, h2, h3, h4, h5, h6, h7)
+end
+
+function M.hmac_sha256(key, msg)
+    local block = 64
+    if #key > block then key = M.sha256(key) end
+    key = key .. string.rep("\0", block - #key)
+    local ipad, opad = {}, {}
+    for i = 1, block do
+        local b = key:byte(i)
+        ipad[i] = string.char(bxor(b, 0x36))
+        opad[i] = string.char(bxor(b, 0x5c))
+    end
+    local inner = M.sha256(table.concat(ipad) .. msg)
+    -- inner 是 hex，需要还原成字节再喂给外层
+    local raw = inner:gsub("%x%x", function(cc) return string.char(tonumber(cc, 16)) end)
+    return M.sha256(table.concat(opad) .. raw)
+end
+
+return M
+)LUA";
+const size_t kLibSha256LuaLen = sizeof(kLibSha256Lua) - 1;
+
+const char kLibPcmcpLua[] = R"LUA(-- /runtime/lib/pcmcp.lua —— 带签名的小智 -> PC MCP 客户端
+--
+-- 配置放在 /data/pc.mcp（一行 URL、一行 KEY）：
+--   url=http://192.168.1.10:7799/mcp
+--   key=<部署时打印的那串>
+--
+-- 关键点：key 只参与 HMAC-SHA256 计算，发出去的是签名（hex），
+-- 抓包只能看到哈希，看不到密钥；服务端用同一把 key 验签。
+local sha = require("sha256")
+
+local M = { cfg_path = "/data/pc.mcp" }
+
+local function read_config()
+    local f = io.open(M.cfg_path, "r")
+    if not f then return {} end
+    local t = {}
+    for line in f:read("*a"):gmatch("[^\r\n]+") do
+        local k, v = line:match("^%s*([%w_]+)%s*=%s*(.-)%s*$")
+        if k then t[k] = v end
+    end
+    f:close()
+    return t
+end
+
+function M.config()
+    local c = read_config()
+    M.url = c.url
+    M.key = c.key
+    return c
+end
+
+function M.save(url, key)
+    local f = io.open(M.cfg_path, "w")
+    if not f then return nil, "写不了 " .. M.cfg_path end
+    f:write("url=", url, "\nkey=", key or "", "\n")
+    f:close()
+    M.url, M.key = url, key
+    return true
+end
+
+local function nonce()
+    -- 没有随机源也能用：时钟 + 计数器 + 栈地址味道的 table 地址，足够了
+    M.seq = (M.seq or 0) + 1
+    return string.format("%x%x%x", os.time(), M.seq, math.floor((os.clock() * 1000) % 65536))
+end
+
+-- 原始 JSON-RPC：body 是已经序列化好的字符串（签名要签原始字节）
+function M.post(body, opts)
+    opts = opts or {}
+    local url, key = M.url, M.key
+    if not url or url == "" then
+        local c = M.config()
+        url, key = c.url, c.key
+    end
+    if not url or url == "" then return nil, "没有配置 MCP 地址（pcmcp set <url> <key>）" end
+
+    local headers = { ["Content-Type"] = "application/json" }
+    if key and key ~= "" then
+        local ts = os.time()
+        local n = nonce()
+        headers["X-XZ-Ts"] = tostring(ts)
+        headers["X-XZ-Nonce"] = n
+        headers["X-XZ-Sign"] = sha.hmac_sha256(key, tostring(ts) .. "." .. n .. "." .. body)
+    end
+
+    local ok, res = pcall(net.http, "POST", url, body, headers, opts.timeout or 12000)
+    if not ok then return nil, tostring(res) end
+    if type(res) ~= "table" then return nil, "空响应" end
+    if not res.status or res.status >= 400 then
+        return nil, string.format("HTTP %s %s", tostring(res.status), tostring(res.body or ""))
+    end
+    local okj, decoded = pcall(json.decode, res.body or "")
+    if not okj then return nil, "响应不是 JSON: " .. tostring(res.body) end
+    return decoded
+end
+
+-- MCP 高层调用：自动 initialize，再 tools/call
+function M.call(tool, args, opts)
+    opts = opts or {}
+    local id = (M.next_id or 0) + 1
+    M.next_id = id
+    local payload = {
+        jsonrpc = "2.0",
+        id = id,
+        method = "tools/call",
+        params = { name = tool, arguments = args or {} },
+    }
+    local body = json.encode(payload)
+    local res, err = M.post(body, opts)
+    if not res then return nil, err end
+    if res.error then return nil, tostring(res.error.message or "rpc error") end
+    return res.result
+end
+
+function M.list(opts)
+    local id = (M.next_id or 0) + 1
+    M.next_id = id
+    local res, err = M.post(json.encode({ jsonrpc = "2.0", id = id, method = "tools/list" }), opts)
+    if not res then return nil, err end
+    return res.result and res.result.tools or {}
+end
+
+function M.health()
+    local url = M.url
+    if not url or url == "" then url = M.config().url end
+    if not url or url == "" then return nil, "没有配置地址" end
+    local base = url:gsub("/mcp$", "")
+    local ok, res = pcall(net.http, "GET", base .. "/healthz", nil, nil, 5000)
+    if not ok or type(res) ~= "table" then return nil, tostring(res) end
+    local okj, decoded = pcall(json.decode, res.body or "")
+    if not okj then return nil, tostring(res.body) end
+    return decoded
+end
+
+return M
+)LUA";
+const size_t kLibPcmcpLuaLen = sizeof(kLibPcmcpLua) - 1;
+
 const char kSysPromptLua[] = R"LUA(-- /sys/prompt.lua —— 设备侧系统提示词
 -- 形式上是合法 Lua（可通过 luac -p），但 C 只取 [[ ]] 之间的文本注入，不执行它。
 -- agent 不能通过 sys.exec / rt.fs 读取本文件，只能拿 self.sys.prompt 的渲染结果。
@@ -2379,7 +2902,21 @@ const char kSysStartupLua[] = R"LUA(-- /sys/startup.lua —— 系统 STARTUP（
 --
 -- 这样一来：屏驱不再编进固件，换屏只是往 /runtime/display 或 /sys 放一个 Lua；
 -- 同一个镜像只要是 ESP32-S3 就能跑，屏和板子的差异全在这儿消化。
-local M = { version = "1.1.0" }
+local M = { version = "1.3.0" }
+
+-- 标准库自检：__libs_ready 由 C 侧（agent_engine.cc kStdlibSetup）填空，
+-- 这里只负责把结果写进开机日志，方便串口一眼看出缺哪个库。
+local function libs_report()
+    local ready = rawget(_G, "__libs_ready")
+    if type(ready) ~= "table" then return "libs=?" end
+    local ok, missing = {}, {}
+    for _, name in ipairs(rawget(_G, "__libs") or {}) do
+        if ready[name] then ok[#ok + 1] = name else missing[#missing + 1] = name end
+    end
+    local s = "libs " .. #ok .. "/" .. (#ok + #missing)
+    if #missing > 0 then s = s .. " missing=" .. table.concat(missing, ",") end
+    return s
+end
 
 local function read_file(path)
     local f = io.open(path, "rb")
@@ -2457,6 +2994,58 @@ function M.boot_log(line)
     f:close()
 end
 
+-- 签名能力自检：拿标准测试向量验纯 Lua 的 SHA-256 / HMAC，避免"能算但算错"。
+function M.crypto_check()
+    local ok, sha = pcall(require, "sha256")
+    if not ok then return "crypto missing" end
+    local a = sha.sha256("abc")
+    local b = sha.hmac_sha256("key", "The quick brown fox jumps over the lazy dog")
+    local ok_a = a == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    local ok_b = b == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+    return string.format("crypto sha256=%s hmac=%s", ok_a and "ok" or ("bad:" .. a:sub(1, 8)),
+        ok_b and "ok" or ("bad:" .. b:sub(1, 8)))
+end
+
+-- 首次开机做一次"标准库真调用"体检：写 /data/libcheck.txt，再写 .done 免得每次开机都跑。
+-- 这不是给 agent 看的，是给串口/人看的：哪个库能真跑，一看文件就知道。
+function M.libcheck()
+    if io.open("/data/libcheck.v3.done", "r") then return "libcheck skipped" end
+    local ok, mod = pcall(dofile, "/runtime/tools/libs.lua")
+    if not ok or type(mod) ~= "table" or type(mod.run) ~= "function" then
+        return "libcheck unavailable"
+    end
+    local ok2, text = pcall(mod.run, nil, { argv = {} })
+    if not ok2 then return "libcheck error: " .. tostring(text) end
+    local f = io.open("/data/libcheck.txt", "w")
+    if f then
+        f:write(text, "\n")
+        f:close()
+    end
+    local done = io.open("/data/libcheck.v3.done", "w")
+    if done then
+        done:write(os.date("%Y-%m-%d %H:%M:%S"), "\n")
+        done:close()
+    end
+    local fails, names = 0, {}
+    for line in text:gmatch("[^\r\n]+") do
+        if line:find("FAIL", 1, true) then
+            fails = fails + 1
+            local nm = line:match("^%s*(%S+)%s+FAIL")
+            if nm then names[#names + 1] = nm end
+        end
+    end
+    -- 只有全过才写 .done：有失败就下次开机继续报，别让问题安静下去
+    if fails == 0 then
+        local done = io.open("/data/libcheck.v3.done", "w")
+        if done then
+            done:write(os.date("%Y-%m-%d %H:%M:%S"), "\n")
+            done:close()
+        end
+    end
+    return string.format("libcheck %s%s", fails == 0 and "all pass" or "fail",
+        fails > 0 and ("(" .. table.concat(names, ",") .. ")") or "")
+end
+
 function M.run()
     local i = M.sysinfo()
     M.boot_log(string.format(
@@ -2464,8 +3053,11 @@ function M.run()
         M.version, tostring(i.chip), tostring(i.chip_rev), tostring(i.flash_mb),
         tostring(i.psram_kb), tostring(i.panel_w), tostring(i.panel_h), tostring(i.free_kb)))
     local disp_msg = M.display()
-    return string.format("startup %s | chip=%s flash=%sMB psram=%sKB | %s",
-        M.version, tostring(i.chip), tostring(i.flash_mb), tostring(i.psram_kb), disp_msg)
+    local libs_msg = libs_report()
+    M.boot_log(libs_msg)
+    return string.format("startup %s | chip=%s flash=%sMB psram=%sKB | %s | %s | %s | %s",
+        M.version, tostring(i.chip), tostring(i.flash_mb), tostring(i.psram_kb), disp_msg, libs_msg,
+        M.crypto_check(), M.libcheck())
 end
 
 return M

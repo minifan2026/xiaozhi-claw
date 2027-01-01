@@ -5,6 +5,7 @@
 #include <esp_timer.h>
 
 #include <cstring>
+#include <string>
 
 #include "agent/agent_fs.h"
 #include "sdkconfig.h"
@@ -78,6 +79,39 @@ void LuaEngine::SetupHook(int timeout_ms) {
     lua_sethook(L_, &LuaEngine::Hook, LUA_MASKCOUNT, kHookCount);
 }
 
+// 标准库落地配置：openlibs 已经把 base/coroutine/string/table/math/io/os/utf8/
+// package/debug 全开，但脚本路径和"设备上没有 /bin/sh"这两件事要在这里对齐，
+// 免得 Lua 侧一 require 就找不到文件、一 popen 就崩。
+static const char kStdlibSetup[] = R"LUA(
+package.path = "/runtime/lib/?.lua;/runtime/lib/?/init.lua;/runtime/mod/?.lua;/data/lib/?.lua;/data/?.lua;./?.lua"
+package.cpath = ""
+local function no_shell()
+  return nil, "no /bin/sh on device: use shell tools (.lsh) instead"
+end
+if os then
+  os.execute = no_shell
+  os.exit = function() return no_shell() end
+  os.getenv = os.getenv or function() return nil end
+end
+if io then
+  io.popen = no_shell
+  io.tmpfile = io.tmpfile or function() return nil, "tmpfile unsupported" end
+end
+-- 设备上可用的标准库清单，给 shell/selftest 查
+local function has(name)
+  local ok, lib = pcall(require, name)
+  if not ok then return false end
+  return lib ~= nil
+end
+_G.__libs = {
+  "base", "coroutine", "string", "table", "math", "io", "os", "utf8", "package", "debug"
+}
+_G.__libs_ready = {}
+for _, n in ipairs(_G.__libs) do
+  _G.__libs_ready[n] = (n == "base") or has(n)
+end
+)LUA";
+
 bool LuaEngine::Start() {
     if (started_) {
         return true;
@@ -93,6 +127,26 @@ bool LuaEngine::Start() {
     *static_cast<LuaEngine**>(lua_getextraspace(L_)) = this;
 
     luaL_openlibs(L_);
+    if (luaL_dostring(L_, kStdlibSetup) != LUA_OK) {
+        const char* err = lua_tostring(L_, -1);
+        ESP_LOGW(TAG, "stdlib setup failed: %s", err != nullptr ? err : "?");
+        lua_pop(L_, 1);
+    } else {
+        lua_getglobal(L_, "__libs_ready");
+        std::string ready;
+        if (lua_istable(L_, -1)) {
+            lua_pushnil(L_);
+            while (lua_next(L_, -2) != 0) {
+                if (lua_isboolean(L_, -1) && lua_toboolean(L_, -1)) {
+                    if (!ready.empty()) ready += ",";
+                    ready += lua_tostring(L_, -2);
+                }
+                lua_pop(L_, 1);
+            }
+        }
+        lua_pop(L_, 1);
+        ESP_LOGI(TAG, "stdlib ok: %s", ready.c_str());
+    }
     InstallBindings();
 
     queue_ = xQueueCreate(8, sizeof(Job*));

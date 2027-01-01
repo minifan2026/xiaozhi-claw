@@ -10,7 +10,21 @@
 --
 -- 这样一来：屏驱不再编进固件，换屏只是往 /runtime/display 或 /sys 放一个 Lua；
 -- 同一个镜像只要是 ESP32-S3 就能跑，屏和板子的差异全在这儿消化。
-local M = { version = "1.1.0" }
+local M = { version = "1.3.0" }
+
+-- 标准库自检：__libs_ready 由 C 侧（agent_engine.cc kStdlibSetup）填空，
+-- 这里只负责把结果写进开机日志，方便串口一眼看出缺哪个库。
+local function libs_report()
+    local ready = rawget(_G, "__libs_ready")
+    if type(ready) ~= "table" then return "libs=?" end
+    local ok, missing = {}, {}
+    for _, name in ipairs(rawget(_G, "__libs") or {}) do
+        if ready[name] then ok[#ok + 1] = name else missing[#missing + 1] = name end
+    end
+    local s = "libs " .. #ok .. "/" .. (#ok + #missing)
+    if #missing > 0 then s = s .. " missing=" .. table.concat(missing, ",") end
+    return s
+end
 
 local function read_file(path)
     local f = io.open(path, "rb")
@@ -88,6 +102,58 @@ function M.boot_log(line)
     f:close()
 end
 
+-- 签名能力自检：拿标准测试向量验纯 Lua 的 SHA-256 / HMAC，避免"能算但算错"。
+function M.crypto_check()
+    local ok, sha = pcall(require, "sha256")
+    if not ok then return "crypto missing" end
+    local a = sha.sha256("abc")
+    local b = sha.hmac_sha256("key", "The quick brown fox jumps over the lazy dog")
+    local ok_a = a == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    local ok_b = b == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+    return string.format("crypto sha256=%s hmac=%s", ok_a and "ok" or ("bad:" .. a:sub(1, 8)),
+        ok_b and "ok" or ("bad:" .. b:sub(1, 8)))
+end
+
+-- 首次开机做一次"标准库真调用"体检：写 /data/libcheck.txt，再写 .done 免得每次开机都跑。
+-- 这不是给 agent 看的，是给串口/人看的：哪个库能真跑，一看文件就知道。
+function M.libcheck()
+    if io.open("/data/libcheck.v3.done", "r") then return "libcheck skipped" end
+    local ok, mod = pcall(dofile, "/runtime/tools/libs.lua")
+    if not ok or type(mod) ~= "table" or type(mod.run) ~= "function" then
+        return "libcheck unavailable"
+    end
+    local ok2, text = pcall(mod.run, nil, { argv = {} })
+    if not ok2 then return "libcheck error: " .. tostring(text) end
+    local f = io.open("/data/libcheck.txt", "w")
+    if f then
+        f:write(text, "\n")
+        f:close()
+    end
+    local done = io.open("/data/libcheck.v3.done", "w")
+    if done then
+        done:write(os.date("%Y-%m-%d %H:%M:%S"), "\n")
+        done:close()
+    end
+    local fails, names = 0, {}
+    for line in text:gmatch("[^\r\n]+") do
+        if line:find("FAIL", 1, true) then
+            fails = fails + 1
+            local nm = line:match("^%s*(%S+)%s+FAIL")
+            if nm then names[#names + 1] = nm end
+        end
+    end
+    -- 只有全过才写 .done：有失败就下次开机继续报，别让问题安静下去
+    if fails == 0 then
+        local done = io.open("/data/libcheck.v3.done", "w")
+        if done then
+            done:write(os.date("%Y-%m-%d %H:%M:%S"), "\n")
+            done:close()
+        end
+    end
+    return string.format("libcheck %s%s", fails == 0 and "all pass" or "fail",
+        fails > 0 and ("(" .. table.concat(names, ",") .. ")") or "")
+end
+
 function M.run()
     local i = M.sysinfo()
     M.boot_log(string.format(
@@ -95,8 +161,11 @@ function M.run()
         M.version, tostring(i.chip), tostring(i.chip_rev), tostring(i.flash_mb),
         tostring(i.psram_kb), tostring(i.panel_w), tostring(i.panel_h), tostring(i.free_kb)))
     local disp_msg = M.display()
-    return string.format("startup %s | chip=%s flash=%sMB psram=%sKB | %s",
-        M.version, tostring(i.chip), tostring(i.flash_mb), tostring(i.psram_kb), disp_msg)
+    local libs_msg = libs_report()
+    M.boot_log(libs_msg)
+    return string.format("startup %s | chip=%s flash=%sMB psram=%sKB | %s | %s | %s | %s",
+        M.version, tostring(i.chip), tostring(i.flash_mb), tostring(i.psram_kb), disp_msg, libs_msg,
+        M.crypto_check(), M.libcheck())
 end
 
 return M

@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include <dirent.h>
 #include <sys/stat.h>
@@ -30,7 +31,7 @@ namespace agent {
 
 static const char* TAG = "agent_rt";
 
-static constexpr const char* kSeedVersion = "2.3.1";
+static constexpr const char* kSeedVersion = "2.4.0";
 
 struct SeedFile {
     const char* path;
@@ -52,6 +53,11 @@ static const SeedFile kSeeds[] = {
     {"/runtime/tools/snd.lua", kToolSndLua, &kToolSndLuaLen},
     {"/runtime/tools/img.lua", kToolImgLua, &kToolImgLuaLen},
     {"/runtime/tools/selftest.lua", kToolSelftestLua, &kToolSelftestLuaLen},
+    {"/runtime/tools/gpio.lua", kToolGpioLua, &kToolGpioLuaLen},
+    {"/runtime/tools/libs.lua", kToolLibsLua, &kToolLibsLuaLen},
+    {"/runtime/tools/pcmcp.lua", kToolPcmcpLua, &kToolPcmcpLuaLen},
+    {"/runtime/lib/sha256.lua", kLibSha256Lua, &kLibSha256LuaLen},
+    {"/runtime/lib/pcmcp.lua", kLibPcmcpLua, &kLibPcmcpLuaLen},
 };
 
 Runtime& Runtime::Get() {
@@ -197,20 +203,56 @@ SpaceInfo Runtime::Space(const char* base) const {
 
 bool Runtime::SeedIfNeeded(bool force) {
     if (!mounts_[0].ok) return false;
-    // 已经有播种过，但版本不同就补一遍：只补缺失的文件，已存在的不动（用户手改的保留）
-    if (!force) {
+    // 每次开机都做一遍比对：便宜（读几份脚本比 FNV），但省掉"改了 Lua 却忘了 bump 版本、
+    // 刷完固件发现设备上还是旧脚本"这一类问题。版本号只用于日志追溯。
+    {
         FILE* vf = fopen("/runtime/.seed_version", "rb");
         if (vf != nullptr) {
             char buf[32] = {0};
             size_t n = fread(buf, 1, sizeof(buf) - 1, vf);
             fclose(vf);
             buf[n] = '\0';
-            if (strncmp(buf, kSeedVersion, strlen(kSeedVersion)) == 0) return false;
-            ESP_LOGI(TAG, "seed version %s -> %s, topping up", buf, kSeedVersion);
+            if (strncmp(buf, kSeedVersion, strlen(kSeedVersion)) != 0) {
+                ESP_LOGI(TAG, "seed version %s -> %s", buf, kSeedVersion);
+            }
         }
     }
 
+    // 已播种文件的指纹（FNV-1a）：用来区分"还是我们上次写的那份"和"用户改过了"。
+    // 只有前者才允许被新固件覆盖，用户手改的一律保留。
+    struct Fingerprint {
+        std::string path;
+        uint32_t hash;
+    };
+    std::vector<Fingerprint> prev;
+    {
+        FILE* mf = fopen("/runtime/.seed_manifest", "rb");
+        if (mf != nullptr) {
+            char line[160];
+            while (fgets(line, sizeof(line), mf) != nullptr) {
+                std::string s(line);
+                while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+                size_t sp = s.rfind(' ');
+                if (sp == std::string::npos) continue;
+                Fingerprint fp;
+                fp.path = s.substr(0, sp);
+                fp.hash = static_cast<uint32_t>(strtoul(s.c_str() + sp + 1, nullptr, 16));
+                prev.push_back(fp);
+            }
+            fclose(mf);
+        }
+    }
+    auto hash_of = [](const char* data, size_t len) {
+        uint32_t h = 2166136261u;
+        for (size_t i = 0; i < len; ++i) {
+            h ^= static_cast<uint8_t>(data[i]);
+            h *= 16777619u;
+        }
+        return h;
+    };
+
     int written = 0, skipped = 0;
+    std::string manifest;
     for (const auto& s : kSeeds) {
         size_t len = s.len ? *s.len : 0;
         if (len == 0 || s.data == nullptr) {
@@ -218,15 +260,95 @@ bool Runtime::SeedIfNeeded(bool force) {
             skipped++;
             continue;
         }
-        if (!force && PathExists(s.path)) {
+        uint32_t want = hash_of(s.data, len);
+        bool exists = PathExists(s.path);
+        bool untouched = false;
+        bool stale = false;   // 老固件留下的脚本：没被我们记账过，但也不是用户改的
+        if (!exists) {
+            untouched = true;
+        } else if (force) {
+            untouched = true;
+        } else {
+            // 现有文件是不是我们上次写的内容？
+            FILE* f = fopen(s.path, "rb");
+            if (f != nullptr) {
+                std::string cur;
+                char buf[512];
+                size_t n;
+                while ((n = fread(buf, 1, sizeof(buf), f)) > 0) cur.append(buf, n);
+                fclose(f);
+                uint32_t have = hash_of(cur.data(), cur.size());
+                if (have == want) {
+                    untouched = false;  // 内容已是最新，什么都不用做
+                    manifest += std::string(s.path) + " " + std::to_string(want) + "\n";
+                    skipped++;
+                    continue;
+                }
+                bool known = false;
+                for (const auto& fp : prev) {
+                    if (fp.path == s.path && fp.hash == have) {
+                        known = true;  // 上次就是我们写的，没被改过 -> 可以覆盖
+                        break;
+                    }
+                    if (fp.path == s.path) known = false;
+                }
+                if (known) {
+                    untouched = true;
+                } else {
+                    // 没有记账（老固件播种的，或第一次跑这套逻辑）：内容该更新了。
+                    // 先留一份备份，用户真改过也能捞回来，再覆盖成固件版本。
+                    stale = true;
+                    untouched = true;
+                }
+            }
+        }
+        if (stale) {
+            // 备份到 /runtime/cache/seed_backup/<相对路径压平>
+            std::string rel = std::string(s.path);
+            for (auto& ch : rel) {
+                if (ch == '/') ch = '_';
+            }
+            std::string backup_dir = "/runtime/cache/seed_backup";
+            mkdir("/runtime/cache", 0777);
+            mkdir(backup_dir.c_str(), 0777);
+            std::string backup = backup_dir + rel;
+            FILE* src = fopen(s.path, "rb");
+            if (src != nullptr) {
+                std::string cur;
+                char buf[512];
+                size_t n;
+                while ((n = fread(buf, 1, sizeof(buf), src)) > 0) cur.append(buf, n);
+                fclose(src);
+                if (WriteWholeFile(backup.c_str(), cur.data(), cur.size())) {
+                    ESP_LOGW(TAG, "seed %s: stale copy backed up to %s", s.path, backup.c_str());
+                }
+            }
+        }
+        if (!untouched) {
+            ESP_LOGI(TAG, "seed %s: user modified, keep", s.path);
             skipped++;
+            // 用户改过的文件仍然按"用户内容"记账，后续固件不再试图覆盖
+            FILE* f = fopen(s.path, "rb");
+            if (f != nullptr) {
+                std::string cur;
+                char buf[512];
+                size_t n;
+                while ((n = fread(buf, 1, sizeof(buf), f)) > 0) cur.append(buf, n);
+                fclose(f);
+                manifest += std::string(s.path) + " " + std::to_string(hash_of(cur.data(), cur.size())) + "\n";
+            }
             continue;
         }
-        if (WriteWholeFile(s.path, s.data, len)) written++;
-        else {
+        if (WriteWholeFile(s.path, s.data, len)) {
+            written++;
+            manifest += std::string(s.path) + " " + std::to_string(want) + "\n";
+        } else {
             ESP_LOGE(TAG, "seed write failed: %s", s.path);
             skipped++;
         }
+    }
+    if (!manifest.empty()) {
+        WriteWholeFile("/runtime/.seed_manifest", manifest.data(), manifest.size());
     }
 
     WriteWholeFile("/runtime/.seed_version", kSeedVersion, strlen(kSeedVersion));

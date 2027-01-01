@@ -16,6 +16,7 @@
 #include <netdb.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <strings.h>
 #include <unistd.h>
 
 #include <cJSON.h>
@@ -24,8 +25,10 @@
 #include <esp_http_client.h>
 #include <esp_log.h>
 #include <esp_system.h>
+#include <esp_rom_sys.h>
 #include <esp_timer.h>
 #include <driver/gpio.h>
+#include <esp_adc/adc_oneshot.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -554,6 +557,70 @@ int l_net_dns(lua_State* L) {
     return 1;
 }
 
+
+int l_gpio_toggle(lua_State* L) {
+    int pin = static_cast<int>(luaL_checkinteger(L, 1));
+    if (pin < 0 || pin >= GPIO_NUM_MAX) {
+        PushError(L, "invalid pin");
+        return 2;
+    }
+    auto gpio = static_cast<gpio_num_t>(pin);
+    int level = gpio_get_level(gpio) ? 0 : 1;
+    gpio_set_level(gpio, level);
+    lua_pushinteger(L, level);
+    return 1;
+}
+
+// gpio.pulse(pin, us) —— 拉高 us 微秒再拉低，适合点灯/触发外部芯片
+int l_gpio_pulse(lua_State* L) {
+    int pin = static_cast<int>(luaL_checkinteger(L, 1));
+    int us = static_cast<int>(luaL_optinteger(L, 2, 10));
+    if (pin < 0 || pin >= GPIO_NUM_MAX || us <= 0) {
+        PushError(L, "invalid args");
+        return 2;
+    }
+    auto gpio = static_cast<gpio_num_t>(pin);
+    gpio_set_level(gpio, 1);
+    esp_rom_delay_us(static_cast<uint32_t>(us));
+    gpio_set_level(gpio, 0);
+    return 0;
+}
+
+// gpio.adc(channel) —— 一次性采样，返回原始值（0..4095）
+int l_gpio_adc(lua_State* L) {
+    int channel = static_cast<int>(luaL_checkinteger(L, 1));
+    adc_unit_t unit = ADC_UNIT_1;
+    if (channel >= 8) {
+        unit = ADC_UNIT_2;
+        channel -= 8;
+    }
+    if (channel < 0 || channel > 9) {
+        PushError(L, "invalid adc channel");
+        return 2;
+    }
+    adc_oneshot_unit_handle_t handle = nullptr;
+    adc_oneshot_unit_init_cfg_t init_cfg = {};
+    init_cfg.unit_id = unit;
+    if (adc_oneshot_new_unit(&init_cfg, &handle) != ESP_OK) {
+        PushError(L, "adc init failed");
+        return 2;
+    }
+    adc_oneshot_chan_cfg_t chan_cfg = {};
+    chan_cfg.atten = ADC_ATTEN_DB_12;
+    chan_cfg.bitwidth = ADC_BITWIDTH_DEFAULT;
+    esp_err_t err = adc_oneshot_config_channel(handle, static_cast<adc_channel_t>(channel), &chan_cfg);
+    int raw = -1;
+    if (err == ESP_OK) {
+        err = adc_oneshot_read(handle, static_cast<adc_channel_t>(channel), &raw);
+    }
+    adc_oneshot_del_unit(handle);
+    if (err != ESP_OK) {
+        PushError(L, "adc read failed");
+        return 2;
+    }
+    lua_pushinteger(L, raw);
+    return 1;
+}
 // TCP 连通性探测：等价于 shell 里的 ping，但走的是设备真的能用的 lwIP socket。
 int l_net_probe(lua_State* L) {
     const char* host = luaL_checkstring(L, 1);
@@ -611,14 +678,33 @@ esp_err_t HttpEventHandler(esp_http_client_event_t* evt) {
     return ESP_OK;
 }
 
+// 参数顺序两种写法都收：
+//   net.http(url[, method[, body[, headers[, timeout]]]])
+//   net.http(method, url[, body[, headers[, timeout]]])   ← Lua 侧习惯写法
 int l_net_http(lua_State* L) {
-    const char* url = luaL_checkstring(L, 1);
-    const char* method = luaL_optstring(L, 2, "GET");
-    const char* body = luaL_optstring(L, 3, "");
-    bool has_headers = lua_istable(L, 4);
+    const char* a1 = luaL_checkstring(L, 1);
+    const char* a2 = luaL_optstring(L, 2, "");
+    auto is_method = [](const char* s) {
+        return s != nullptr && (strcasecmp(s, "GET") == 0 || strcasecmp(s, "POST") == 0 ||
+                                strcasecmp(s, "PUT") == 0 || strcasecmp(s, "DELETE") == 0 ||
+                                strcasecmp(s, "HEAD") == 0);
+    };
+    const char* url = a1;
+    const char* method = "GET";
+    int body_index = 3;
+    if (is_method(a1) && a2[0] != '\0') {
+        method = a1;
+        url = a2;
+        body_index = 3;
+    } else if (is_method(a2)) {
+        method = a2;
+    }
+    const char* body = luaL_optstring(L, body_index, "");
+    bool has_headers = lua_istable(L, body_index + 1);
+    int headers_index = body_index + 1;
     int timeout_ms = 8000;
-    if (lua_isnumber(L, 5)) {
-        timeout_ms = static_cast<int>(lua_tointeger(L, 5));
+    if (lua_isnumber(L, body_index + 2)) {
+        timeout_ms = static_cast<int>(lua_tointeger(L, body_index + 2));
         if (timeout_ms < 1000) {
             timeout_ms = 1000;
         } else if (timeout_ms > 60000) {
@@ -643,7 +729,7 @@ int l_net_http(lua_State* L) {
     // 头表：{"Key" = "Value"}；值可以是字符串或数字
     if (has_headers) {
         lua_pushnil(L);
-        while (lua_next(L, 4) != 0) {
+        while (lua_next(L, headers_index) != 0) {
             if (lua_isstring(L, -2) && lua_isstring(L, -1)) {
                 esp_http_client_set_header(client, lua_tostring(L, -2), lua_tostring(L, -1));
             }
@@ -651,22 +737,24 @@ int l_net_http(lua_State* L) {
         }
     }
 
-    if (strcmp(method, "POST") == 0) {
+    if (strcasecmp(method, "POST") == 0) {
         esp_http_client_set_method(client, HTTP_METHOD_POST);
-        if (!has_headers || lua_getfield(L, 4, "Content-Type") == LUA_TNIL) {
+        if (!has_headers || lua_getfield(L, headers_index, "Content-Type") == LUA_TNIL) {
             esp_http_client_set_header(client, "Content-Type", "application/json");
         }
         if (has_headers) {
             lua_pop(L, 1);
         }
         esp_http_client_set_post_field(client, body, static_cast<int>(strlen(body)));
-    } else if (strcmp(method, "PUT") == 0) {
+    } else if (strcasecmp(method, "PUT") == 0) {
         esp_http_client_set_method(client, HTTP_METHOD_PUT);
         esp_http_client_set_post_field(client, body, static_cast<int>(strlen(body)));
-    } else if (strcmp(method, "DELETE") != 0) {
-        esp_http_client_set_method(client, HTTP_METHOD_GET);
-    } else {
+    } else if (strcasecmp(method, "HEAD") == 0) {
+        esp_http_client_set_method(client, HTTP_METHOD_HEAD);
+    } else if (strcasecmp(method, "DELETE") == 0) {
         esp_http_client_set_method(client, HTTP_METHOD_DELETE);
+    } else {
+        esp_http_client_set_method(client, HTTP_METHOD_GET);
     }
 
     esp_err_t err = esp_http_client_perform(client);
@@ -972,6 +1060,9 @@ void LuaEngine::InstallBindings() {
         {"write", l_gpio_write},
         {"read", l_gpio_read},
         {"scan", l_gpio_scan},
+        {"toggle", l_gpio_toggle},
+        {"pulse", l_gpio_pulse},
+        {"adc", l_gpio_adc},
         {nullptr, nullptr},
     };
     static const luaL_Reg net_fns[] = {

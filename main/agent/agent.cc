@@ -13,7 +13,7 @@ static const char* TAG = "Agent";
 
 // 内置脚本版本：改了 scripts/ 下的内容就把它加一，
 // 下次启动会把新版脚本写到工作区（只覆盖内置文件，不碰用户新增的）。
-static const char* kScriptVersion = "0.2.2";
+static const char* kScriptVersion = "0.2.3";
 
 Agent& Agent::GetInstance() {
     static Agent instance;
