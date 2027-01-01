@@ -10,6 +10,7 @@
 
 #ifdef AGENT_HAVE_LVGL
 #include <lvgl.h>
+#include "display/lvgl_display/lvgl_font.h"
 #endif
 
 static const char* TAG = "AgentUI";
@@ -260,15 +261,25 @@ void AgentUI::Text(int x, int y, const std::string& text, int color_hex, int fon
     if (x >= canvas_w_ || y >= canvas_h_ || x < 0 || y < 0) {
         return;
     }
-    (void)font_size;  // 字体由 LVGL 默认字体决定，避免每块板再链一份字体表
+    (void)font_size;  // 字体由屏驱动提供的文本字体决定，避免每块板再链一份字体表
     DisplayLockGuard guard(display);
     if (!guard) {
         return;
     }
+    // 优先用当前主题的文本字体（zh-CN 下是带 CJK 的 common 字体），
+    // 只有拿不到时才退回 LVGL 默认字体（纯拉丁，中文会缺字）。
+    const lv_font_t* text_font = LV_FONT_DEFAULT;
+    if (Theme* theme = display->GetTheme(); theme != nullptr) {
+        if (auto font = theme->GetTextFont(); font != nullptr) {
+            if (const lv_font_t* f = font->font(); f != nullptr) {
+                text_font = f;
+            }
+        }
+    }
     lv_draw_label_dsc_t dsc;
     lv_draw_label_dsc_init(&dsc);
     dsc.color = lv_color_hex(static_cast<uint32_t>(color_hex));
-    dsc.font = LV_FONT_DEFAULT;
+    dsc.font = text_font;
     lv_layer_t layer;
     lv_canvas_init_layer(canvas_, &layer);
     lv_area_t area;

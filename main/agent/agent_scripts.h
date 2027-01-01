@@ -36,6 +36,8 @@ extern const char kToolInstallLua[];
 extern const size_t kToolInstallLuaLen;
 extern const char kToolMemLua[];
 extern const size_t kToolMemLuaLen;
+extern const char kSysStartupLua[];
+extern const size_t kSysStartupLuaLen;
 extern const char kSysPromptLua[];
 extern const size_t kSysPromptLuaLen;
 extern const size_t kMcpRemoteLuaLen;

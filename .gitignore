@@ -21,3 +21,6 @@ main/mmap_generate_emoji.h
 *.bin
 mmap_generate_*.h
 .clangd
+build_*.log
+serial_*.log
+flash_*.log

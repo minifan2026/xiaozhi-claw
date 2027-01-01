@@ -4,6 +4,7 @@
 
 #include "agent_cache.h"
 #include "agent_engine.h"
+#include "agent_startup.h"
 #include "agent_fs.h"
 #include "agent_runtime.h"
 #include "agent_scripts.h"
@@ -12,7 +13,7 @@ static const char* TAG = "Agent";
 
 // 内置脚本版本：改了 scripts/ 下的内容就把它加一，
 // 下次启动会把新版脚本写到工作区（只覆盖内置文件，不碰用户新增的）。
-static const char* kScriptVersion = "0.2.1";
+static const char* kScriptVersion = "0.2.2";
 
 Agent& Agent::GetInstance() {
     static Agent instance;
@@ -59,6 +60,9 @@ void Agent::Initialize() {
     } else {
         ESP_LOGI(TAG, "runtime shell online: %s", rt.output.c_str());
     }
+
+    // 开机 STARTUP：C 写系统事实 → /sys/startup.lua 决定挂哪个屏、做什么
+    agent::StartupOnce();
 
     // mod 的画面由 Lua 任务自己按 5Hz 驱动，不额外开 timer
     LuaEngine::GetInstance().SetTick("agent_mod_tick", 200);

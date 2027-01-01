@@ -11,9 +11,9 @@ local layouts = {
         emote = { x = 110, y = 40, size = 100 },
         text = { x = 8, y = 150, w = 304, h = 80, lines = 4 },
         buttons = {
-            inc = { x = 8, y = 210, w = 96, h = 28, label = "<" },
-            confirm = { x = 112, y = 210, w = 96, h = 28, label = "OK" },
-            dec = { x = 216, y = 210, w = 96, h = 28, label = ">" },
+            inc = { x = 8, y = 210, w = 96, h = 28, label = "上" },
+            confirm = { x = 112, y = 210, w = 96, h = 28, label = "确定" },
+            dec = { x = 216, y = 210, w = 96, h = 28, label = "下" },
         },
     },
     ["240x240"] = {
@@ -21,9 +21,9 @@ local layouts = {
         emote = { x = 70, y = 30, size = 100 },
         text = { x = 6, y = 140, w = 228, h = 60, lines = 3 },
         buttons = {
-            inc = { x = 6, y = 206, w = 72, h = 26, label = "<" },
-            confirm = { x = 84, y = 206, w = 72, h = 26, label = "OK" },
-            dec = { x = 162, y = 206, w = 72, h = 26, label = ">" },
+            inc = { x = 6, y = 206, w = 72, h = 26, label = "上" },
+            confirm = { x = 84, y = 206, w = 72, h = 26, label = "确定" },
+            dec = { x = 162, y = 206, w = 72, h = 26, label = "下" },
         },
     },
     ["128x64"] = {
@@ -31,9 +31,9 @@ local layouts = {
         emote = { x = 44, y = 8, size = 40 },
         text = { x = 2, y = 26, w = 124, h = 30, lines = 2 },
         buttons = {
-            inc = { x = 0, y = 52, w = 40, h = 12, label = "<" },
-            confirm = { x = 44, y = 52, w = 40, h = 12, label = "OK" },
-            dec = { x = 88, y = 52, w = 40, h = 12, label = ">" },
+            inc = { x = 0, y = 52, w = 40, h = 12, label = "上" },
+            confirm = { x = 44, y = 52, w = 40, h = 12, label = "确定" },
+            dec = { x = 88, y = 52, w = 40, h = 12, label = "下" },
         },
     },
 }
@@ -51,9 +51,9 @@ local function fallback(w, h)
         text = { x = 4, y = math.floor(h * 0.62), w = w - 8,
                  h = math.floor(h * 0.26), lines = (h > 200) and 4 or 2 },
         buttons = {
-            inc = { x = 8, y = h - bh - 4, w = bw, h = bh, label = "<" },
-            confirm = { x = 8 + bw + 4, y = h - bh - 4, w = bw, h = bh, label = "OK" },
-            dec = { x = 8 + (bw + 4) * 2, y = h - bh - 4, w = bw, h = bh, label = ">" },
+            inc = { x = 8, y = h - bh - 4, w = bw, h = bh, label = "上" },
+            confirm = { x = 8 + bw + 4, y = h - bh - 4, w = bw, h = bh, label = "确定" },
+            dec = { x = 8 + (bw + 4) * 2, y = h - bh - 4, w = bw, h = bh, label = "下" },
         },
     }
 end

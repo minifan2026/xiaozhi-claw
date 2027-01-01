@@ -974,11 +974,11 @@ CONFIG_FLASH_DEFAULT_ASSETS=y
 # default:
 # CONFIG_FLASH_CUSTOM_ASSETS is not set
 # default:
-# CONFIG_LANGUAGE_ZH_CN is not set
+CONFIG_LANGUAGE_ZH_CN=y
 # default:
 # CONFIG_LANGUAGE_ZH_TW is not set
 # default:
-CONFIG_LANGUAGE_EN_US=y
+# CONFIG_LANGUAGE_EN_US is not set
 # default:
 # CONFIG_LANGUAGE_JA_JP is not set
 # default:

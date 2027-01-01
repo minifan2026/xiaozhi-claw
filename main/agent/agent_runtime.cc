@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 #include <dirent.h>
 #include <sys/stat.h>
@@ -29,7 +30,7 @@ namespace agent {
 
 static const char* TAG = "agent_rt";
 
-static constexpr const char* kSeedVersion = "2.2.0";
+static constexpr const char* kSeedVersion = "2.3.1";
 
 struct SeedFile {
     const char* path;
@@ -230,12 +231,35 @@ bool Runtime::SeedIfNeeded(bool force) {
 
     WriteWholeFile("/runtime/.seed_version", kSeedVersion, strlen(kSeedVersion));
 
-    // 提示词放在 /sys：agent 不能读源文件，只能由 rt.prompt()/self.sys.prompt 注入
-    if (mounts_[1].ok && !PathExists(CONFIG_AGENT_PROMPT_PATH)) {
-        if (WriteWholeFile(CONFIG_AGENT_PROMPT_PATH, kSysPromptLua, kSysPromptLuaLen)) {
-            ESP_LOGI(TAG, "seeded system prompt -> %s", CONFIG_AGENT_PROMPT_PATH);
+    // 系统级文件由固件持有：内容与固件不一致就直接覆盖，避免升级后残留旧脚本。
+    // （/runtime 下的用户脚本仍然只补缺失，不覆盖用户改动）
+    auto seed_system_file = [](const char* path, const char* data, size_t len, const char* what) {
+        if (data == nullptr || len == 0) return;
+        bool same = false;
+        FILE* f = fopen(path, "rb");
+        if (f != nullptr) {
+            std::string cur;
+            char buf[512];
+            size_t n;
+            while ((n = fread(buf, 1, sizeof(buf), f)) > 0) cur.append(buf, n);
+            fclose(f);
+            same = (cur.size() == len && memcmp(cur.data(), data, len) == 0);
         }
+        if (same) return;
+        if (WriteWholeFile(path, data, len)) {
+            ESP_LOGI(TAG, "seeded %s -> %s", what, path);
+        }
+    };
+
+    // 提示词放在 /sys：agent 不能读源文件，只能由 rt.prompt()/self.sys.prompt 注入
+    if (mounts_[1].ok) {
+        seed_system_file(CONFIG_AGENT_PROMPT_PATH, kSysPromptLua, kSysPromptLuaLen, "system prompt");
     }
+    // 系统 STARTUP 也放 /sys：agent 不可读不可写，只能由人手动改
+    if (mounts_[1].ok) {
+        seed_system_file("/sys/startup.lua", kSysStartupLua, kSysStartupLuaLen, "system startup");
+    }
+
     ESP_LOGI(TAG, "seed done: %d written, %d skipped", written, skipped);
     return written > 0;
 }

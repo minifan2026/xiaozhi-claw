@@ -39,6 +39,7 @@ MAPPING = {
     "runtime/tools/img.lua": "kToolImgLua",
     "runtime/tools/selftest.lua": "kToolSelftestLua",
     "sys/prompt.lua": "kSysPromptLua",
+    "sys/startup.lua": "kSysStartupLua",
 }
 
 HEADER = """// 本文件由 tools/embed_scripts.py 自动生成，请勿手工修改。

@@ -80,9 +80,9 @@ public:
         MountRect btn_inc;      // 增大
         MountRect btn_confirm;  // 确定
         MountRect btn_dec;      // 减小
-        std::string label_inc = "<";
-        std::string label_confirm = "OK";
-        std::string label_dec = ">";
+        std::string label_inc = "上";
+        std::string label_confirm = "确定";
+        std::string label_dec = "下";
     };
 
     bool MountLayout(const LayoutSpec& layout);
