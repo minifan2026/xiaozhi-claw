@@ -40,6 +40,7 @@ static const SeedFile kSeeds[] = {
     {"/runtime/tools/upgrade.lua", kToolUpgradeLua, &kToolUpgradeLuaLen},
     {"/runtime/tools/disp.lua", kToolDispLua, &kToolDispLuaLen},
     {"/runtime/tools/mem.lua", kToolMemLua, &kToolMemLuaLen},
+    {"/runtime/tools/install.lua", kToolInstallLua, &kToolInstallLuaLen},
 };
 
 Runtime& Runtime::Get() {

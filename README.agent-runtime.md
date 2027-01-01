@@ -181,7 +181,30 @@ v2（新增）：
 self.sys.boot          取回 /sys/boot.lsh 的执行结果（拉式，调用即 ack）
 self.sys.prompt        取回系统提示词渲染结果
 self.sys.mem           本地环回记忆：add / tail / clear
+self.sys.push          传输/升级接口：把 Lua 或配置推进设备并落盘（见第 8.1 节）
 ```
+
+### 8.1 传输 / 升级接口：东西怎么进设备
+
+PC 端（`minifan2026/xiaozhi-claw-pc`）、网页、串口，任何能连 MCP 的客户端都能往设备里塞文件，落盘立刻生效：往 `/runtime/tools/` 放就是一条新 shell 命令，往 `/runtime/skills/`、`/runtime/shell/` 放就是新技能和新 `.lsh`。
+
+两条路，判定完全一样：
+
+```
+MCP   self.sys.push    path / content(base64) / mode(overwrite|append) / tier(user)
+Lua   sys.install(path, base64, append?)      外部推来的内容落盘
+      sys.install_file(src, dst)              设备内搬运，例如 net.download 落到 /data/inbox
+shell install <src> <dst>                     上面的命令行包装
+```
+
+写权限是硬边界，`self.sys.push` 和 `sys.install` 共用同一个 `DenyReason()`：
+
+| 级别 | 路径 | 谁可以写 |
+| --- | --- | --- |
+| user | `/data/`、`/runtime/{user,tools,skills,mods,shell,cache}/` | agent 自己就能写，MCP 直接推 |
+| system | `/sys/`（提示词、`boot.lsh`）、`/runtime/lib/`、`/runtime/core/`、`/runtime/display/`（屏幕适配）、`/runtime/shell.lua` 本体 | **只能人手动加**：烧写、串口、恢复模式 |
+
+也就是说：**加工具、加技能、加脚本、加数据 —— 自动；改底座、改提示词、改 UI 适配、换内核 —— 人工。** 一次生成就能改掉底座这事儿太危险，不给模型这个口子。想动系统级，就把文件放进 `/data/inbox/`，自己走烧写或串口覆盖 `/sys` 对应分区。
 
 ---
 

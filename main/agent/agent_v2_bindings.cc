@@ -29,6 +29,10 @@
 #include "agent_runtime.h"
 #include "mcp_server.h"
 
+extern "C" {
+#include "mbedtls/base64.h"
+}
+
 namespace agent {
 
 static const char* TAG = "agent_v2";
@@ -310,12 +314,132 @@ static const luaL_Reg kV2Net[] = {
 };
 
 // 把 v2 入口并到已有 sys / rt 表（v1 的 sys 表保留，不覆盖已有字段）
+// ---------------------------------------------------------------- 传输 / 升级接口
+// PC 端（或任意 MCP 客户端、网页、串口）把一份 Lua / 配置 / 资源推进设备，
+// 设备把它落到自己的运行时目录，立刻生效：tools 加完就是新命令，skills/mods 加完就能装。
+//
+// 分级是硬边界：
+//   user   可写 —— /data/ /runtime/{user,tools,skills,mods,shell,cache}/
+//   system 一律拒绝 —— /sys/（提示词、开机脚本）、/runtime/lib、/runtime/core、
+//                     /runtime/display（屏幕适配）、/runtime/shell.lua 本体
+// 想做"能动态改 UI / 换内核"这种高级操作，必须人手动来（物理烧写、串口、自建 recovery），
+// 不给模型这个口子，否则一次生成就能把底座改崩。
+static bool IsProtectedPath(const char* path);   // 定义在后面（rt.fs 段）
+
+static const char* kUserWritable[] = {
+    "/data/",          "/runtime/user/",  "/runtime/tools/",
+    "/runtime/skills/", "/runtime/mods/", "/runtime/shell/",
+    "/runtime/cache/",
+};
+
+static const char* kSystemPrefix[] = {
+    "/sys/", "/runtime/lib/", "/runtime/core/",
+    "/runtime/display/", "/runtime/shell.lua",
+};
+
+static bool IsUserWritable(const char* path) {
+    if (path == nullptr) return false;
+    for (const char* p : kUserWritable) {
+        if (strncmp(path, p, strlen(p)) == 0) return true;
+    }
+    return false;
+}
+
+static bool IsSystemPath(const char* path) {
+    if (path == nullptr) return false;
+    for (const char* p : kSystemPrefix) {
+        if (strncmp(path, p, strlen(p)) == 0) return true;
+    }
+    return false;
+}
+
+// 返回拒绝原因；nullptr 表示允许。MCP 与 Lua 两条路共用同一套判定。
+static const char* DenyReason(const char* path) {
+    if (IsProtectedPath(path)) return "受保护：只能人工改动";
+    if (IsSystemPath(path)) {
+        return "系统级：必须由人手动添加（烧写/串口/恢复模式），agent 只能写 /data 与 "
+               "/runtime/{user,tools,skills,mods,shell,cache}";
+    }
+    if (!IsUserWritable(path)) return "不在可写白名单内（/data 与 /runtime/{user,tools,skills,mods,shell,cache}）";
+    return nullptr;
+}
+
+static void CheckWritable(lua_State* L, const char* fn, const char* path) {
+    const char* why = DenyReason(path);
+    if (why != nullptr) luaL_error(L, "%s: %s %s", fn, path, why);
+}
+
+// sys.install(path, base64, append?) —— 外部推来的内容落盘
+static int l_sys_install(lua_State* L) {
+    const char* path = luaL_checkstring(L, 1);
+    size_t blen = 0;
+    const char* b64 = luaL_checklstring(L, 2, &blen);
+    bool append = lua_toboolean(L, 3) != 0;
+    CheckWritable(L, "sys.install", path);
+
+    // 允许 data:application/...;base64,xxx 这种前缀
+    if (blen > 5 && strncmp(b64, "data:", 5) == 0) {
+        const char* comma = static_cast<const char*>(memchr(b64, ',', blen));
+        if (comma != nullptr) {
+            blen -= static_cast<size_t>(comma + 1 - b64);
+            b64 = comma + 1;
+        }
+    }
+
+    size_t cap = blen * 3 / 4 + 8;
+    std::vector<unsigned char> out(cap);
+    size_t olen = 0;
+    int rc = mbedtls_base64_decode(out.data(), out.size(), &olen,
+                                   reinterpret_cast<const unsigned char*>(b64), blen);
+    if (rc != 0) return luaL_error(L, "sys.install: base64 解码失败 (rc=%d)", rc);
+
+    FILE* f = fopen(path, append ? "ab" : "wb");
+    if (f == nullptr) return luaL_error(L, "sys.install: 打不开 %s", path);
+    size_t w = fwrite(out.data(), 1, olen, f);
+    fclose(f);
+    if (w != olen) return luaL_error(L, "sys.install: 写入不完整 %s (%u/%u)", path,
+                                     (unsigned)w, (unsigned)olen);
+    lua_pushinteger(L, static_cast<lua_Integer>(w));
+    return 1;
+}
+
+// sys.install_file(src, dst) —— 设备内搬运（例如 net.download 落到 /data/inbox 再装进来）
+static int l_sys_install_file(lua_State* L) {
+    const char* src = luaL_checkstring(L, 1);
+    const char* dst = luaL_checkstring(L, 2);
+    CheckWritable(L, "sys.install_file", dst);
+
+    FILE* in = fopen(src, "rb");
+    if (in == nullptr) return luaL_error(L, "sys.install_file: 打不开源文件 %s", src);
+    FILE* out = fopen(dst, "wb");
+    if (out == nullptr) {
+        fclose(in);
+        return luaL_error(L, "sys.install_file: 打不开目标 %s", dst);
+    }
+    char buf[512];
+    size_t total = 0, n = 0;
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+        if (fwrite(buf, 1, n, out) != n) {
+            fclose(in);
+            fclose(out);
+            return luaL_error(L, "sys.install_file: 写入中断 %s", dst);
+        }
+        total += n;
+    }
+    fclose(in);
+    fclose(out);
+    lua_pushinteger(L, static_cast<lua_Integer>(total));
+    return 1;
+}
+
 static const luaL_Reg kV2Sys[] = {
     {"exec", l_sys_exec},
     {"eval", l_sys_eval},
     {"tools", l_sys_tools},
     {"which", l_sys_which},
     {"millis", l_sys_millis},
+    {"install", l_sys_install},
+    {"install_file", l_sys_install_file},
     {nullptr, nullptr},
 };
 
@@ -551,5 +675,65 @@ void RegisterV2McpTools() {
                 return std::unexpected(r.error);
             }
             return r.output;
+        });
+
+    // 传输 / 升级接口：PC 端（或任意 MCP 客户端）把一份 Lua / 配置 / 资源推进设备
+    server.AddTool(
+        "self.sys.push",
+        "把内容推进设备运行时，落盘即生效（tools 加完就是新命令，skills/mods/.lsh 同理）。"
+        "可写范围只有 user 级：/data、/runtime/{user,tools,skills,mods,shell,cache}。"
+        "系统级目标（/sys 提示词与开机脚本、/runtime/lib、/runtime/core、/runtime/display 屏幕适配、"
+        "/runtime/shell.lua 本体）一律拒绝——那些能改 UI、能换内核的高级操作必须由人手动加，"
+        "只能靠烧写 / 串口 / 恢复模式，不走这个口子。"
+        "大文件用 append=true 分块续写。",
+        PropertyList(std::vector<Property>{
+            Property("path", kPropertyTypeString),
+            Property("content", kPropertyTypeString),
+            Property("mode", kPropertyTypeString, "overwrite"),
+            Property("tier", kPropertyTypeString, "user")}),
+        [](const PropertyList& properties) -> ToolResult {
+            auto path = properties["path"].value<std::string>();
+            auto content = properties["content"].value<std::string>();
+            auto mode = properties["mode"].value<std::string>();
+            auto tier = properties["tier"].value<std::string>();
+
+            if (tier != "user") {
+                return std::unexpected(std::string(
+                    "拒绝：tier=") + tier +
+                    "。系统级改动（提示词 / 内核 Lua / 屏幕适配 / 开机脚本）必须由人手动完成，"
+                    "agent 只能写 user 级路径。");
+            }
+            const char* why = agent::DenyReason(path.c_str());
+            if (why != nullptr) {
+                return std::unexpected(path + " " + why);
+            }
+
+            size_t blen = content.size();
+            const char* b64 = content.c_str();
+            if (blen > 5 && strncmp(b64, "data:", 5) == 0) {
+                const char* comma = static_cast<const char*>(memchr(b64, ',', blen));
+                if (comma != nullptr) {
+                    blen -= static_cast<size_t>(comma + 1 - b64);
+                    b64 = comma + 1;
+                }
+            }
+            std::vector<unsigned char> out(blen * 3 / 4 + 8);
+            size_t olen = 0;
+            int rc = mbedtls_base64_decode(out.data(), out.size(), &olen,
+                                           reinterpret_cast<const unsigned char*>(b64), blen);
+            if (rc != 0) {
+                return std::unexpected(std::string("base64 解码失败 (rc=") + std::to_string(rc) + ")");
+            }
+            bool append = (mode == "append");
+            FILE* f = fopen(path.c_str(), append ? "ab" : "wb");
+            if (f == nullptr) {
+                return std::unexpected("打不开 " + path);
+            }
+            size_t w = fwrite(out.data(), 1, olen, f);
+            fclose(f);
+            if (w != olen) {
+                return std::unexpected("写入不完整 " + path);
+            }
+            return std::string("installed ") + path + " (" + std::to_string(w) + " bytes)";
         });
 }
