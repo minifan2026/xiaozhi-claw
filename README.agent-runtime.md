@@ -222,6 +222,12 @@ call export.bat
 idf.py build
 ```
 
+仓库里带了一份已经调好的 `sdkconfig.agent-claw`（上游 `.gitignore` 忽略 `sdkconfig`，所以它没叫这个名字）。第一次编译前把它复制成 `sdkconfig` 即可，省得一项项对：
+
+```bat
+copy /y sdkconfig.agent-claw sdkconfig
+```
+
 关键 `sdkconfig`：
 
 ```
