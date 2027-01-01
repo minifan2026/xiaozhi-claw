@@ -3,7 +3,7 @@
 （日本語 | [中文](README_zh.md) | [English](README.md)）
 
 [![GitHub Stars](https://img.shields.io/github/stars/78/xiaozhi-esp32?style=social)](https://github.com/78/xiaozhi-esp32/stargazers)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: NCRL-1.0](https://img.shields.io/badge/License-NCRL--1.0-blue.svg)](LICENSE)
 
 ## はじめに
 

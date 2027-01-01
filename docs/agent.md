@@ -230,5 +230,5 @@ remote call pc pc.exec {"command":"whoami"}
 原版小智没有这套库，所以它不走设备侧挂载，直接把
 `http://<电脑IP>:7799/mcp?token=<令牌>` 配成一个 HTTP MCP 接入点即可。
 
-服务端本体单独成库：`xiaozhi-pc-mcp`（纯 Python 标准库，Apache-2.0），
+服务端本体单独成库：`xiaozhi-pc-mcp`（纯 Python 标准库，同一份非商业互惠许可证 1.0），
 提供 `pc.exec / pc.fs.* / pc.sys.info / pc.proc.* / pc.screen.* / pc.clip.* / pc.open`。

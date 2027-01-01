@@ -3,7 +3,7 @@
 (English | [中文](README_zh.md) | [日本語](README_ja.md))
 
 [![GitHub Stars](https://img.shields.io/github/stars/78/xiaozhi-esp32?style=social)](https://github.com/78/xiaozhi-esp32/stargazers)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: NCRL-1.0](https://img.shields.io/badge/License-NCRL--1.0-blue.svg)](LICENSE)
 
 ## Introduction
 
@@ -224,14 +224,17 @@ This branch keeps all upstream capabilities and adds a **device-side Lua agent r
 
 ### License and AI involvement
 
-- upstream xiaozhi-esp32 code stays under **MIT** (see `LICENSE`);
-- the agent extension code in this repository is licensed under **Apache-2.0**
-  (see `LICENSE-APACHE`);
+- this repository as a whole is released under the **Non-Commercial Reciprocal
+  License 1.0** (see `LICENSE`, copyright holder `minifan2026`) — source-visible,
+  non-commercial, reciprocal; it is not an OSI-approved open source license;
+- upstream `xiaozhi-esp32` code keeps its original **MIT** license
+  (see `LICENSE-UPSTREAM`), and this license does not weaken those rights;
 - the bundled Lua interpreter is MIT (Lua.org, PUC-Rio);
-- see `NOTICE` for the exact boundaries between the three.
+- the PC-side companion `xiaozhi-claw-pc` is released under the same license.
 
 > **Note: the agent extension in this repository (Lua runtime integration and bindings,
 > agent shell, skill / mod framework, UI echo and takeover, documentation) was produced
 > with the help of an AI coding assistant, reviewed by a human and verified by building
 > the firmware.** This statement is recorded to keep provenance clear for future
-> maintenance; the extension is provided "AS IS" under Apache-2.0, without warranty.
+> maintenance; the extension is provided "AS IS" under the Non-Commercial Reciprocal
+> License 1.0, without warranty.

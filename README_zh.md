@@ -3,7 +3,7 @@
 （中文 | [English](README.md) | [日本語](README_ja.md)）
 
 [![GitHub Stars](https://img.shields.io/github/stars/78/xiaozhi-esp32?style=social)](https://github.com/78/xiaozhi-esp32/stargazers)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: NCRL-1.0](https://img.shields.io/badge/License-NCRL--1.0-blue.svg)](LICENSE)
 
 ## 介绍
 
@@ -230,12 +230,13 @@ partitions/v2/     16m_agent.csv / 8m_agent.csv：给工作区留出 1MB
 
 ### 许可证与 AI 参与说明
 
-- 上游 xiaozhi-esp32 代码继续遵循 **MIT**（见 `LICENSE`）；
-- 本仓库新增的 agent 扩展代码采用 **Apache-2.0**（见 `LICENSE-APACHE`）；
+- 本仓库整体采用 **非商业互惠许可证 1.0（Non-Commercial Reciprocal License 1.0）**
+  发布（见 `LICENSE`，版权持有人 `minifan2026`）——源码可见、非商业、互惠，不是 OSI 认可的开源许可证；
+- 上游 xiaozhi-esp32 代码继续遵循其原始 **MIT**（见 `LICENSE-UPSTREAM`），本许可证不改变、不削弱这些权利；
 - 内置 Lua 解释器为 MIT（Lua.org, PUC-Rio）；
-- 三者的边界与声明见 `NOTICE`。
+- PC 端配套项目 `xiaozhi-claw-pc` 使用同一份许可证。
 
 > **声明：本仓库的 agent 扩展部分（Lua 运行时移植与绑定、agent shell、
 > skill / mod 框架、UI 回显与接管、文档）由 AI 编程助手参与生成，
 > 经人工审阅与实机编译验证后提交。** 后续维护中如出现实现分歧，以此声明
-> 与 `NOTICE` 记录的来源为准；该部分按 Apache-2.0 "AS IS" 提供，不附带担保。
+> 记录为准；该部分按非商业互惠许可证 1.0 "AS IS" 提供，不附带担保。
