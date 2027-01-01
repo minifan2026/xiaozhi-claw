@@ -27,6 +27,9 @@
 #include "agent_engine.h"   // 必须最先：补 LLONG_MAX 并引入 lua 头
 #include "agent_cache.h"
 #include "agent_runtime.h"
+#include "agent_ui.h"
+#include "board.h"
+#include "display.h"
 #include "mcp_server.h"
 
 extern "C" {
@@ -569,6 +572,143 @@ static int l_rt_boot_pending(lua_State* L) {
     return 1;
 }
 
+// ---------------------------------------------------------------- ui.mount / disp.panel
+// C 层只给事实，布局由 Lua（/runtime/display/adapter.lua）算：
+//   ui.mount(layout)  → true | nil, err
+//   ui.unmount()
+//   ui.active()       → bool
+//   disp.panel()      → { w, h, depth, color, rot, touch, name }
+static AgentUI::MountRect ReadRect(lua_State* L, int idx) {
+    AgentUI::MountRect r;
+    if (!lua_istable(L, idx)) return r;
+    int abs = lua_absindex(L, idx);
+    const char* names[] = {"x", "y", "w", "h"};
+    int* fields[] = {&r.x, &r.y, &r.w, &r.h};
+    for (int i = 0; i < 4; i++) {
+        lua_getfield(L, abs, names[i]);
+        if (lua_isnumber(L, -1)) *fields[i] = static_cast<int>(lua_tointeger(L, -1));
+        lua_pop(L, 1);
+    }
+    return r;
+}
+
+static void ReadLayout(lua_State* L, int idx, AgentUI::LayoutSpec* out) {
+    int abs = lua_absindex(L, idx);
+
+    lua_getfield(L, abs, "key");
+    if (lua_isstring(L, -1)) out->key = lua_tostring(L, -1);
+    lua_pop(L, 1);
+
+    lua_getfield(L, abs, "status_h");
+    if (lua_isnumber(L, -1)) out->status_h = static_cast<int>(lua_tointeger(L, -1));
+    lua_pop(L, 1);
+
+    lua_getfield(L, abs, "text");
+    out->text = ReadRect(L, -1);
+    if (lua_istable(L, -1)) {
+        lua_getfield(L, -1, "lines");
+        if (lua_isnumber(L, -1)) out->text_lines = static_cast<int>(lua_tointeger(L, -1));
+        lua_pop(L, 1);
+    }
+    lua_pop(L, 1);
+    if (out->text_lines == 0) out->text_lines = 2;
+
+    lua_getfield(L, abs, "emote");
+    out->emote = ReadRect(L, -1);
+    lua_pop(L, 1);
+
+    lua_getfield(L, abs, "buttons");
+    if (lua_istable(L, -1)) {
+        int btns = lua_absindex(L, -1);
+        struct {
+            const char* name;
+            AgentUI::MountRect* rect;
+            std::string* label;
+            const char* fallback;
+        } items[] = {
+            {"inc", &out->btn_inc, &out->label_inc, "<"},
+            {"confirm", &out->btn_confirm, &out->label_confirm, "OK"},
+            {"dec", &out->btn_dec, &out->label_dec, ">"},
+        };
+        for (auto& item : items) {
+            lua_getfield(L, btns, item.name);
+            *item.rect = ReadRect(L, -1);
+            if (lua_istable(L, -1)) {
+                lua_getfield(L, -1, "label");
+                if (lua_isstring(L, -1)) *item.label = lua_tostring(L, -1);
+                lua_pop(L, 1);
+            }
+            lua_pop(L, 1);
+            if (item.label->empty()) *item.label = item.fallback;
+        }
+    }
+    lua_pop(L, 1);
+}
+
+static int l_ui_mount(lua_State* L) {
+    luaL_checktype(L, 1, LUA_TTABLE);
+    AgentUI::LayoutSpec layout;
+    ReadLayout(L, 1, &layout);
+    if (!AgentUI::GetInstance().MountLayout(layout)) {
+        lua_pushnil(L);
+        lua_pushstring(L, "ui.mount: 界面不可用（没有 Display 或没编进 LVGL）");
+        return 2;
+    }
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+static int l_ui_unmount(lua_State* L) {
+    AgentUI::GetInstance().UnmountLayout();
+    return 0;
+}
+
+static int l_ui_active(lua_State* L) {
+    lua_pushboolean(L, AgentUI::GetInstance().LayoutActive());
+    return 1;
+}
+
+static int l_disp_panel(lua_State* L) {
+    Display* display = Board::GetInstance().GetDisplay();
+    if (display == nullptr) {
+        lua_pushnil(L);
+        lua_pushstring(L, "disp.panel: 这块板子没有 Display");
+        return 2;
+    }
+    lua_newtable(L);
+    lua_pushinteger(L, display->width());
+    lua_setfield(L, -2, "w");
+    lua_pushinteger(L, display->height());
+    lua_setfield(L, -2, "h");
+#ifdef LV_COLOR_DEPTH
+    lua_pushinteger(L, LV_COLOR_DEPTH);
+#else
+    lua_pushinteger(L, 16);
+#endif
+    lua_setfield(L, -2, "depth");
+    lua_pushstring(L, "rgb565");
+    lua_setfield(L, -2, "color");
+    lua_pushinteger(L, 0);
+    lua_setfield(L, -2, "rot");
+    lua_pushboolean(L, 0);
+    lua_setfield(L, -2, "touch");
+    lua_pushstring(L, Board::GetInstance().GetBoardType().c_str());
+    lua_setfield(L, -2, "name");
+    return 1;
+}
+
+static const luaL_Reg kV2Ui[] = {
+    {"mount", l_ui_mount},
+    {"unmount", l_ui_unmount},
+    {"active", l_ui_active},
+    {nullptr, nullptr},
+};
+
+static const luaL_Reg kV2Disp[] = {
+    {"panel", l_disp_panel},
+    {nullptr, nullptr},
+};
+
 static const luaL_Reg kV2Fs[] = {
     {"list", l_vfs_list},   {"read", l_vfs_read},   {"write", l_vfs_write},
     {"append", l_vfs_append}, {"remove", l_vfs_remove}, {"mkdir", l_vfs_mkdir},
@@ -607,6 +747,8 @@ static void MergeTable(lua_State* L, const char* name, const luaL_Reg* regs) {
 int OpenV2(lua_State* L) {
     MergeTable(L, "sys", kV2Sys);
     MergeTable(L, "rt", kV2Rt);
+    MergeTable(L, "ui", kV2Ui);      // ui.mount / ui.unmount / ui.active
+    MergeTable(L, "disp", kV2Disp);  // disp.panel()
     // rt.fs 子表：VFS 直读 /runtime /sys /data
     lua_getglobal(L, "rt");
     luaL_newlib(L, kV2Fs);

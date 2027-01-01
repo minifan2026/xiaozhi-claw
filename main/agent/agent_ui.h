@@ -58,6 +58,34 @@ public:
     // 返回 true 表示事件已被接管，调用方（Button）不应再走原生逻辑。
     bool DispatchButton(const char* role, ButtonEvent event);
 
+    // ---- 布局挂载：Lua 给坐标，C 层翻成 LVGL ----
+    // 语义是"在原生界面之上叠一层声明式布局"，不重画小智自己的 UI；
+    // 布局由 /runtime/display/adapter.lua 按面板尺寸算出来，换屏不用重编译。
+    struct MountRect {
+        int x = 0;
+        int y = 0;
+        int w = 0;
+        int h = 0;
+    };
+
+    struct LayoutSpec {
+        std::string key;        // 布局标识，显示在状态条上
+        int status_h = 0;       // 状态条高度，0 = 不画
+        int text_lines = 0;     // 文字区占位行数
+        MountRect emote;        // 表情/图形占位
+        MountRect text;         // 文字区
+        MountRect btn_inc;      // 增大
+        MountRect btn_confirm;  // 确定
+        MountRect btn_dec;      // 减小
+        std::string label_inc = "<";
+        std::string label_confirm = "OK";
+        std::string label_dec = ">";
+    };
+
+    bool MountLayout(const LayoutSpec& layout);
+    void UnmountLayout();
+    bool LayoutActive() const;
+
 private:
     AgentUI() = default;
 
@@ -65,6 +93,7 @@ private:
     std::map<std::string, ButtonHandler> button_handlers_;
 #ifdef AGENT_HAVE_LVGL
     _lv_obj_t* canvas_ = nullptr;
+    _lv_obj_t* layout_root_ = nullptr;
     void* canvas_buf_ = nullptr;
     int canvas_w_ = 0;
     int canvas_h_ = 0;

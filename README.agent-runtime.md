@@ -264,6 +264,55 @@ python tools\embed_scripts.py
 
 `/runtime/display/adapter.lua` 按面板类型给出布局与字号（320×240 / 240×240 / 128×64，另带 fallback），运行时加载。换一块屏只改这个文件，不动固件。
 
+分两层：**C 只给事实，Lua 给布局**。
+
+```
+disp.panel()      → { w, h, depth, color, rot, touch, name }   C 层读 Display + 板型
+ui.mount(layout)  → true | nil, err                            C 层把坐标翻成 LVGL 对象
+ui.unmount()      → 卸掉叠层，回原生界面
+ui.active()       → 当前有没有挂布局
+```
+
+布局表就是你看到的样子（`adapter.lua` 里每个分辨率一份）：
+
+```lua
+{ key = "320x240",
+  status_h = 20, text_lines = 4,
+  emote   = { x = 110, y = 40, w = 100, h = 100 },
+  text    = { x = 8, y = 150, w = 304, h = 80, lines = 4 },
+  buttons = { inc = { x = 8,   y = 210, w = 96, h = 28, label = "<"  },
+              confirm = { x = 112, y = 210, w = 96, h = 28, label = "OK" },
+              dec = { x = 216, y = 210, w = 96, h = 28, label = ">"  } } }
+```
+
+挂上去的是叠在 `lv_layer_top()` 上的一层，原生界面还在底下；三个按钮的位置和文案也来自这张表，插件想全重写就改表。
+
+shell 里操作：
+
+```
+disp           当前面板 + 生效布局
+disp panel     面板事实
+disp apply     读面板 → 选布局 → ui.mount
+disp off       ui.unmount，回原生界面
+disp layouts   常见分辨率分别落到哪套布局、什么字号
+```
+
+---
+
+## 10.1 板外存储 /ext
+
+SD 卡走 Kconfig，默认关闭（板子引脚没法猜）：
+
+```
+CONFIG_AGENT_EXT_SD_ENABLE=y
+CONFIG_AGENT_EXT_SD_MOUNT_POINT="/ext"
+CONFIG_AGENT_EXT_SD_CLK_PIN=xx
+CONFIG_AGENT_EXT_SD_CMD_PIN=xx
+CONFIG_AGENT_EXT_SD_D0_PIN=xx
+```
+
+挂上之后 `/ext` 就是个普通路径：`rt.fs`、`sys.install_file` 都能直接读写，任意后缀文件都能往那儿存；`rt.mounted("/ext")` 返回是否挂上。引脚填 -1 时跳过挂载并打一行 warning。
+
 ---
 
 ## 11. 现在能用 / 还没做
@@ -276,12 +325,11 @@ python tools\embed_scripts.py
 **未验证（需要上板）**
 
 - 三分区首次挂载与播种、`sys.exec`、`.lsh`、`self.sys.boot` 回写、`mem` 落盘。
+- `disp apply` 挂布局在真实面板上的观感（字号/间距要不要微调）。
 - 8MB 板布局未实测。
 
 **未实现**
 
-- 插件接管 UI 的 `ui.mount(layout)`（把 Lua 布局表翻成 LVGL 属性）。
-- SD 卡 `/ext` 挂载。
 - 服务端（MCP 互联、操控电脑的那一半）另开仓库：`xiaozhi-claw-pc`。
 
 ---

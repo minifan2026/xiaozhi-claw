@@ -34,6 +34,14 @@ function M.run(rest, ctx)
         return 0
     end
 
+    if sub == "off" then
+        if ui and ui.unmount then
+            pcall(ui.unmount)
+            return "layout unmounted，回到原生界面"
+        end
+        return "ui.unmount 未编译进固件"
+    end
+
     if sub == "layouts" then
         -- adapter 内部表不导出，这里按已知事实试探常见分辨率
         local out = {}

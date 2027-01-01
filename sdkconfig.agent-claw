@@ -1413,6 +1413,8 @@ CONFIG_AGENT_CACHE_RESERVE_KB=48
 CONFIG_AGENT_PROMPT_PATH="/sys/prompt.lua"
 # default:
 CONFIG_AGENT_DISABLE_UPSTREAM_OTA=y
+# default:
+# CONFIG_AGENT_EXT_SD_ENABLE is not set
 # end of Agent (Lua runtime + shell)
 
 #

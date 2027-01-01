@@ -1279,6 +1279,7 @@ idf_component_register(SRCS ${SOURCES}
                         efuse
                         bt
                         fatfs
+                        sdmmc
                         xiaozhi-fonts
                         xiaozhi-wake
                         bundlefs

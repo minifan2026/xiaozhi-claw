@@ -6,6 +6,7 @@
 
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include "esp_app_desc.h"
@@ -13,6 +14,12 @@
 #include "esp_ota_ops.h"
 #include "esp_spiffs.h"   // ESP-IDF 5/6 的头名；esp_vfs_spiffs.h 是旧别名
 #include "esp_system.h"
+
+#if CONFIG_AGENT_EXT_SD_ENABLE
+#include "driver/sdmmc_host.h"
+#include "esp_vfs_fat.h"
+#include "sdmmc_cmd.h"
+#endif
 
 // 内嵌脚本符号在全局作用域（agent_scripts.cc 生成），必须在这里 include，
 // 否则在 namespace agent 里手写 extern 会造出 agent::kToolXxx 这种空符号
@@ -67,6 +74,46 @@ static bool PathExists(const char* path) {
     return stat(path, &st) == 0;
 }
 
+// ---------------------------------------------------------------- 板外存储 /ext
+// 引脚没法猜（板子差异太大），所以走 Kconfig，默认关闭。
+// 挂上之后 /ext 就是一个普通路径：Lua 的 rt.fs / sys.install 都能直接读写。
+#if CONFIG_AGENT_EXT_SD_ENABLE
+static void MountExtStorage() {
+    const int clk = CONFIG_AGENT_EXT_SD_CLK_PIN;
+    const int cmd = CONFIG_AGENT_EXT_SD_CMD_PIN;
+    const int d0 = CONFIG_AGENT_EXT_SD_D0_PIN;
+    if (clk < 0 || cmd < 0 || d0 < 0) {
+        ESP_LOGW(TAG, "/ext 未配置引脚（CLK/CMD/D0），跳过 SD 挂载");
+        return;
+    }
+
+    esp_vfs_fat_sdmmc_mount_config_t mount_config = {};
+    mount_config.format_if_mount_failed = false;
+    mount_config.max_files = 4;
+    mount_config.allocation_unit_size = 16 * 1024;
+
+    sdmmc_host_t host = SDMMC_HOST_DEFAULT();
+    host.slot = SDMMC_HOST_SLOT_1;
+    host.max_freq_khz = SDMMC_FREQ_DEFAULT;
+
+    sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
+    slot.width = 1;
+    slot.clk = static_cast<gpio_num_t>(clk);
+    slot.cmd = static_cast<gpio_num_t>(cmd);
+    slot.d0 = static_cast<gpio_num_t>(d0);
+    slot.flags |= SDMMC_SLOT_FLAG_INTERNAL_PULLUP;
+
+    sdmmc_card_t* card = nullptr;
+    esp_err_t err = esp_vfs_fat_sdmmc_mount(CONFIG_AGENT_EXT_SD_MOUNT_POINT, &host, &slot,
+                                            &mount_config, &card);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "/ext 挂载失败: %s", esp_err_to_name(err));
+        return;
+    }
+    ESP_LOGI(TAG, "/ext mounted (%s)", card != nullptr ? card->cid.name : "sd");
+}
+#endif
+
 void Runtime::Mount() {
     if (mounted_) return;
 
@@ -109,10 +156,19 @@ void Runtime::Mount() {
         EnsureDir("/data/mem");  // notes.jsonl：本地环回记忆
     }
 
+#if CONFIG_AGENT_EXT_SD_ENABLE
+    MountExtStorage();
+#endif
+
     mounted_ = true;
 }
 
 bool Runtime::Mounted(const char* base) const {
+    if (base != nullptr && strcmp(base, "/ext") == 0) {
+        // /ext 是板外 SD（Kconfig 打开才有），挂没挂上要看文件系统本身
+        struct statvfs st = {};
+        return statvfs("/ext", &st) == 0;
+    }
     for (const auto& m : mounts_) {
         if (strcmp(m.base, base) == 0) return m.ok;
     }
