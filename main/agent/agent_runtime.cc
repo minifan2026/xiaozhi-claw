@@ -31,7 +31,7 @@ namespace agent {
 
 static const char* TAG = "agent_rt";
 
-static constexpr const char* kSeedVersion = "2.5.0";
+static constexpr const char* kSeedVersion = "2.7.0";
 
 struct SeedFile {
     const char* path;
@@ -42,7 +42,6 @@ struct SeedFile {
 static const SeedFile kSeeds[] = {
     {"/runtime/shell.lua", kRuntimeShellLua, &kRuntimeShellLuaLen},
     {"/runtime/lib/mcp_remote.lua", kMcpRemoteLua, &kMcpRemoteLuaLen},
-    {"/runtime/display/adapter.lua", kDisplayAdapterLua, &kDisplayAdapterLuaLen},
     {"/runtime/tools/ping.lua", kToolPingLua, &kToolPingLuaLen},
     {"/runtime/tools/ls.lua", kToolLsLua, &kToolLsLuaLen},
     {"/runtime/tools/cat.lua", kToolCatLua, &kToolCatLuaLen},
@@ -59,6 +58,18 @@ static const SeedFile kSeeds[] = {
     {"/runtime/lib/sha256.lua", kLibSha256Lua, &kLibSha256LuaLen},
     {"/runtime/lib/pcmcp.lua", kLibPcmcpLua, &kLibPcmcpLuaLen},
     {"/runtime/lib/coreutils.lua", kLibCoreutilsLua, &kLibCoreutilsLuaLen},
+    {"/runtime/lib/dkjson.lua", kLibDkjsonLua, &kLibDkjsonLuaLen},
+    {"/runtime/lib/json.lua", kLibJsonLua, &kLibJsonLuaLen},
+    {"/runtime/lib/lfs.lua", kLibLfsLua, &kLibLfsLuaLen},
+    {"/runtime/lib/struct.lua", kLibStructLua, &kLibStructLuaLen},
+    {"/runtime/lib/re.lua", kLibReLua, &kLibReLuaLen},
+    {"/runtime/lib/socket.lua", kLibSocketLua, &kLibSocketLuaLen},
+    {"/runtime/lib/socket/http.lua", kLibSocketHttpLua, &kLibSocketHttpLuaLen},
+    {"/runtime/lib/socket/url.lua", kLibSocketUrlLua, &kLibSocketUrlLuaLen},
+    {"/runtime/lib/socket/ltn12.lua", kLibSocketLtn12Lua, &kLibSocketLtn12LuaLen},
+    {"/runtime/lib/socket/mime.lua", kLibSocketMimeLua, &kLibSocketMimeLuaLen},
+    {"/runtime/lib/ssl.lua", kLibSslLua, &kLibSslLuaLen},
+    {"/runtime/lib/ssl/https.lua", kLibSslHttpsLua, &kLibSslHttpsLuaLen},
     {"/runtime/shell/smoke.lsh", kShellSmokeLsh, &kShellSmokeLshLen},
     {"/runtime/tools/echo.lua", kToolEchoLua, &kToolEchoLuaLen},
     {"/runtime/tools/cp.lua", kToolCpLua, &kToolCpLuaLen},
@@ -412,6 +423,20 @@ bool Runtime::SeedIfNeeded(bool force) {
     // 系统 STARTUP 也放 /sys：agent 不可读不可写，只能由人手动改
     if (mounts_[1].ok) {
         seed_system_file("/sys/startup.lua", kSysStartupLua, kSysStartupLuaLen, "system startup");
+    }
+
+    // 已经被删掉的功能留下的孤儿文件：没人引用，但会一直占着 /runtime，顺手清掉。
+    // （v2.6.0 删除了"额外 UI / 三键布局"那一层，旧的 adapter.lua 不再有任何调用方）
+    static const char* kObsolete[] = {
+        "/runtime/display/adapter.lua",
+    };
+    for (const char* p : kObsolete) {
+        FILE* f = fopen(p, "rb");
+        if (f == nullptr) continue;
+        fclose(f);
+        if (remove(p) == 0) {
+            ESP_LOGI(TAG, "removed obsolete %s", p);
+        }
     }
 
     ESP_LOGI(TAG, "seed done: %d written, %d skipped", written, skipped);

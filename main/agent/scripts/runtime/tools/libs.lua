@@ -72,6 +72,65 @@ check("debug", function()
     return ok and type(info) == "table", ok and info.short_src or "?"
 end)
 
+-- ---- 扩展库（原生 C + 纯 Lua 移植层）----
+check("lpeg", function()
+    local lpeg = require("lpeg")
+    local m = lpeg.match(lpeg.C(lpeg.R("az") ^ 1), "abc123")
+    return m == "abc", tostring(m)
+end)
+check("zlib", function()
+    local zlib = require("zlib")
+    local packed = zlib.compress("hello hello hello hello")
+    local back = zlib.uncompress(packed)
+    local crc = zlib.crc32("123456789")
+    return back == "hello hello hello hello" and crc == 0xCBF43926,
+        string.format("%d->%d crc=%08x", 23, #packed, crc)
+end)
+check("json", function()
+    local j = require("json")
+    local s = j.encode({ a = 1 })
+    local t = j.decode(s)
+    return type(s) == "string" and type(t) == "table" and t.a == 1, s
+end)
+check("dkjson", function()
+    local dk = require("dkjson")
+    local s = dk.encode({ 1, 2, 3 })
+    local v = dk.decode(s)
+    return s == "[1,2,3]" and v[3] == 3, s
+end)
+check("struct", function()
+    local struct = require("struct")
+    local packed, nextpos = struct.pack(">I2", 0x1234)
+    local a, b = struct.unpack(">I2", packed)
+    return a == 0x1234 and nextpos == 3 and b == 3, string.format("%02x/%d", string.byte(packed), nextpos)
+end)
+check("lfs", function()
+    local lfs = require("lfs")
+    local a = lfs.attributes("/data")
+    local n = 0
+    for _ in lfs.dir("/data") do n = n + 1 end
+    return a ~= nil and a.mode == "directory" and n >= 2, "mode=" .. tostring(a and a.mode) .. " entries=" .. n
+end)
+check("socket", function()
+    local socket = require("socket")
+    local url = require("socket.url")
+    local http = require("socket.http")
+    local ltn12 = require("socket.ltn12")
+    local u = url.parse("https://example.com:8443/a?b=1")
+    return type(socket.gettime()) == "number" and u.host == "example.com" and u.port == "8443"
+        and type(http.request) == "function" and type(ltn12.pump) == "table",
+        (u.scheme or "?") .. "://" .. tostring(u.host) .. ":" .. tostring(u.port)
+end)
+check("ssl", function()
+    local ssl = require("ssl")
+    return type(ssl.https) == "table" and type(ssl.https.request) == "function", ssl._VERSION
+end)
+check("re", function()
+    local re = require("re")
+    local m = re.match("^[a-z]+", "hello world")
+    return m == "hello", tostring(m)
+end)
+
 function M.run(rest, ctx)
     local only = (ctx.argv and ctx.argv[1]) or nil
     local lines, bad = {}, 0

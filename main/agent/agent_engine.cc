@@ -10,6 +10,10 @@
 #include "agent/agent_fs.h"
 #include "sdkconfig.h"
 
+// 原生 Lua 扩展的注册函数（LPeg 在 agent/lpeg/lptree.c，zlib 绑定在 agent/lua_zlib.c）
+extern "C" int luaopen_lpeg(lua_State* L);
+extern "C" int luaopen_zlib(lua_State* L);
+
 static const char* TAG = "AgentLua";
 
 #ifndef CONFIG_AGENT_LUA_MEM_LIMIT_KB
@@ -104,12 +108,24 @@ local function has(name)
   return lib ~= nil
 end
 _G.__libs = {
-  "base", "coroutine", "string", "table", "math", "io", "os", "utf8", "package", "debug"
+  "base", "coroutine", "string", "table", "math", "io", "os", "utf8", "package", "debug",
+  -- 原生（C 侧）扩展
+  "lpeg", "zlib", "json",
+  -- 纯 Lua 移植层
+  "dkjson", "lfs", "struct", "socket", "ssl", "re"
 }
 _G.__libs_ready = {}
-for _, n in ipairs(_G.__libs) do
-  _G.__libs_ready[n] = (n == "base") or has(n)
+-- 纯 Lua 层要等 /runtime 挂上才找得到，所以探活做成函数，谁需要谁调
+-- （startup.lua 的 libs_report 会调一次；shell 的 libs 工具也会调）
+function _G.__libs_probe()
+  local ready = {}
+  for _, n in ipairs(_G.__libs) do
+    ready[n] = (n == "base") or has(n)
+  end
+  _G.__libs_ready = ready
+  return ready
 end
+__libs_probe()
 )LUA";
 
 bool LuaEngine::Start() {
@@ -127,6 +143,11 @@ bool LuaEngine::Start() {
     *static_cast<LuaEngine**>(lua_getextraspace(L_)) = this;
 
     luaL_openlibs(L_);
+    // 原生扩展：LPeg（模式匹配）与 zlib（压缩/CRC）。都是"注册即用"，脚本 require 直接拿到。
+    luaL_requiref(L_, "lpeg", luaopen_lpeg, 1);
+    lua_pop(L_, 1);
+    luaL_requiref(L_, "zlib", luaopen_zlib, 1);
+    lua_pop(L_, 1);
     if (luaL_dostring(L_, kStdlibSetup) != LUA_OK) {
         const char* err = lua_tostring(L_, -1);
         ESP_LOGW(TAG, "stdlib setup failed: %s", err != nullptr ? err : "?");

@@ -5,6 +5,7 @@ components/*
 !components/xiaozhi-wake/
 managed_components/
 build/
+build_cam/
 dist/
 .vscode/
 .devcontainer/

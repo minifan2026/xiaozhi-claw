@@ -49,6 +49,14 @@ set(SOURCES "audio/audio_codec.cc"
             "agent/agent_v2_bindings.cc"
     "agent/agent_media.cc"
         "agent/agent_startup.cc"
+            # ---- Lua 扩展：LPeg 1.1.0（模式匹配）+ zlib 绑定 ----
+            "agent/lpeg/lpcap.c"
+            "agent/lpeg/lpcode.c"
+            "agent/lpeg/lpcset.c"
+            "agent/lpeg/lpprint.c"
+            "agent/lpeg/lptree.c"
+            "agent/lpeg/lpvm.c"
+            "agent/lua_zlib.c"
             "system_info.cc"
             "application.cc"
             "ota.cc"
@@ -60,7 +68,7 @@ set(SOURCES "audio/audio_codec.cc"
             "main.cc"
             )
 
-set(INCLUDE_DIRS "." "display" "display/lvgl_display" "display/lvgl_display/jpg" "audio" "audio/demuxer" "protocols")
+set(INCLUDE_DIRS "." "display" "display/lvgl_display" "display/lvgl_display/jpg" "audio" "audio/demuxer" "protocols" "agent/lpeg")
 
 # Add board common files
 list(APPEND SOURCES
@@ -1258,6 +1266,7 @@ idf_component_register(SRCS ${SOURCES}
                     INCLUDE_DIRS ${INCLUDE_DIRS}
                     WHOLE_ARCHIVE
                     PRIV_REQUIRES
+                        zlib
                         esp_pm
                         esp_psram
                         esp_netif

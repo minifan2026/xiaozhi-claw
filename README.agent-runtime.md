@@ -35,7 +35,7 @@
 │   shell.lua            调度器（命令 = 工具文件）              │
 │   tools/*.lua          一条命令一个文件，删文件即删命令        │
 │   lib/*.lua            公共库（mcp_remote 等）               │
-│   display/adapter.lua  屏幕适配（换屏不用重编译）             │
+│   display/panel_*.lua  可选屏驱（自己画 canvas，默认不加载）  │
 │   skills/*.skill.lua   技能 → self.skill.<名字>              │
 │   mods/*.mod.lua       插件（默认禁止自启动）                 │
 │   shell/*.lsh          行式脚本                              │
@@ -162,6 +162,33 @@ mem add 开机连一下网络
 
 ---
 
+## 7.1 标准库与移植过来的第三方库
+
+Lua 5.4 的标准库是**全量**的：`base / coroutine / string（含 pack/unpack）/ table / math / io / os / utf8 / package / debug`。两个和桌面 Lua 不一样的地方是有意的：`os.exit`、`os.execute`、`io.popen` 都换成了"没有 `/bin/sh`"的桩，它们会明确报错而不是静默失败——设备上没有 shell 可起。
+
+在此基础上另外挂了第三方库，分四类，用法跟桌面版一致（都是 `require`）：
+
+| 类别 | 库 | 说明 |
+| --- | --- | --- |
+| 原生 C 移植 | `lpeg`（LPeg 1.1.0）、`zlib` | 直接编译进固件。`lpeg` 用于模式匹配，`zlib.compress/uncompress/deflate/inflate/crc32/adler32` 用于压缩与校验（单次上限 2 MB） |
+| 纯 Lua 移植 | `dkjson`（2.5）、`re`（LPeg 的 re 语法）、`socket.url`、`socket.ltn12`、`socket.mime` | 原样搬进 `/runtime/lib`，可读可改 |
+| 兼容层 | `json`、`lfs`、`struct`、`socket`、`socket.http`、`ssl`、`ssl.https` | 接口照上游，底层走设备自己的 `rt.*` / `net.*` |
+| 不支持 | `luv`（要 libuv）、`socket.tcp/bind/listen/select/udp`（要裸 socket 核心） | 调用会明确报错并提示替代：`net.http` / `net.probe` / `net.dns` |
+
+几个兼容层的具体取舍：
+
+- `json` / `cjson` 是薄壳：有原生 cJSON 就用原生，否则回落到 `dkjson`；`json.null` 指向 `dkjson.null`。
+- `lfs` 走 `rt.fs`，`attributes` 返回 `{mode="file"|"directory", size, modification, ...}`，`dir` 会给出 `.` / `..`；`chdir`、`setmode` 是空操作（返回 true），`link` 明确不支持。
+- `struct` 直接转成 `string.pack/unpack`，格式串沿用上游写法，`pack` 支持第二参 offset、`unpack` 额外返回新 offset、变长字段的 `size` 返回 nil。
+- `socket.http` 和 `ssl.https` 都映射到 `net.http`：`http.request(url[, body])` 或表形式 `{url=, method=, source=, headers=, sink=, timeout=, insecure=}`；`ssl` 的 `verify=="none"` 等价于 `insecure=true`。所以它们是"接口兼容 + 走设备 HTTP 栈"，不是真的自己开 TCP。
+- HTTPS 走 IDF 的证书包（`esp_crt_bundle_attach`），系统时间由 OTA 校验时的服务端时间校准，所以证书有效期判断有依据；真要连自签证书的机器再用 `net.insecure(true)` 或 `insecure = true`。
+
+自检：`libs` 命令会把上面这些逐个**真调用**一遍（不是只看 require 成不成功），开机日志里的 `libs 19/19` 就是同一个探活表。
+
+上游出处与许可：LPeg (c) Roberto Ierusalimschy, MIT；dkjson (c) David Kolf, MIT；LuaSocket (c) Diego Nehab, MIT；luasec MIT；zlib (c) Jean-loup Gailly & Mark Adler, zlib license；`struct` 上游同为 MIT，此处是按 `string.pack` 重写。
+
+---
+
 ## 8. 对外暴露的 MCP 工具
 
 v1（沿用）：
@@ -260,41 +287,34 @@ python tools\embed_scripts.py
 
 ---
 
-## 10. 换屏幕不用重编译
+## 10. 屏幕：没有"额外 UI"
 
-`/runtime/display/adapter.lua` 按面板类型给出布局与字号（320×240 / 240×240 / 128×64，另带 fallback），运行时加载。换一块屏只改这个文件，不动固件。
+屏幕默认完全归小智原生 UI，固件不往上面叠任何东西——没有状态条、没有占位框、没有三个按钮那一层。
+早期版本那套"声明式布局 + 三键"已经整层删掉了（`ui.mount / ui.unmount / ui.active` 与
+`/runtime/display/adapter.lua` 都不再存在）。
 
-分两层：**C 只给事实，Lua 给布局**。
-
-```
-disp.panel()      → { w, h, depth, color, rot, touch, name }   C 层读 Display + 板型
-ui.mount(layout)  → true | nil, err                            C 层把坐标翻成 LVGL 对象
-ui.unmount()      → 卸掉叠层，回原生界面
-ui.active()       → 当前有没有挂布局
-```
-
-布局表就是你看到的样子（`adapter.lua` 里每个分辨率一份）：
+要用 Lua 画整屏，就自己开 canvas：
 
 ```lua
-{ key = "320x240",
-  status_h = 20, text_lines = 4,
-  emote   = { x = 110, y = 40, w = 100, h = 100 },
-  text    = { x = 8, y = 150, w = 304, h = 80, lines = 4 },
-  buttons = { inc = { x = 8,   y = 210, w = 96, h = 28, label = "<"  },
-              confirm = { x = 112, y = 210, w = 96, h = 28, label = "OK" },
-              dec = { x = 216, y = 210, w = 96, h = 28, label = ">"  } } }
+ui.size()                      → { width, height }        屏幕事实
+ui.begin(w, h)                 → bool                     开画布（0 = 整屏）
+ui.fill(0x0000)                铺底
+ui.rect(x, y, w, h, 0xFFFF)    矩形
+ui.text(x, y, "hi", 0xFFFF)    文字
+ui.flush()                     推一帧
+ui.finish()                    收工，回原生界面
 ```
 
-挂上去的是叠在 `lv_layer_top()` 上的一层，原生界面还在底下；三个按钮的位置和文案也来自这张表，插件想全重写就改表。
+想做"换屏不用重编译"，就把这套调用写进 `/runtime/display/panel_<w>x<h>.lua`（或 `/sys/panel_<w>x<h>.lua`），
+`return { auto = true, apply = function() ... end }`；startup 只在它声明 `auto`（或 `/data/ui.mode` 写了
+overlay）时才加载，否则一个像素都不多画。
 
-shell 里操作：
+shell 里看屏幕事实：
 
 ```
-disp           当前面板 + 生效布局
-disp panel     面板事实
-disp apply     读面板 → 选布局 → ui.mount
-disp off       ui.unmount，回原生界面
-disp layouts   常见分辨率分别落到哪套布局、什么字号
+disp           面板摘要（尺寸 / 板型 / 色深 / 触摸）
+disp panel     面板全部字段
+disp size      只取 WxH
 ```
 
 ---
@@ -319,17 +339,20 @@ CONFIG_AGENT_EXT_SD_D0_PIN=xx
 
 **已验证**
 
-- 固件编译通过：`xiaozhi.bin` 2,957,504 字节（占 app 分区 0x3f0000 的 72%）。
+- 固件编译通过：`xiaozhi.bin` 3,147,328 字节（占 app 分区 0x3f0000 的 77%）。
+- 上板实测（bread-compact-wifi / ESP32-S3 N16R8 / SSD1306 128×32，COM6）：`stdlib ok: 19 项`（含 lpeg、zlib）、`startup 1.6.0 | native(xiaozhi) 128x32 | libs 19/19 | crypto sha256=ok hmac=ok`。
 - PC 侧语义测试 `tools/lua_host_v2.lua`（Lua 5.3 跑）35/35 通过：调度、删工具即删命令、坏工具识别、`view` 拒读提示词、`save/run/.lsh` 出错停、`boot` 拉式回写、`mem` 环回、`exec` 多值展开。
+- 纯 Lua 移植层在主机侧做过语义冒烟：`dkjson`、`json`、`socket.url`、`ltn12`、`mime`、`lfs`（对 `rt.fs` 打桩）、`socket/ssl` 接口面。
 
 **未验证（需要上板）**
 
 - 三分区首次挂载与播种、`sys.exec`、`.lsh`、`self.sys.boot` 回写、`mem` 落盘。
-- `disp apply` 挂布局在真实面板上的观感（字号/间距要不要微调）。
 - 8MB 板布局未实测。
+- `lpeg` / `zlib` 的实测用法只在开机探活与 `libs` 命令里跑过小用例，复杂 pattern、大 buffer 压缩未压测。
 
 **未实现**
 
+- `luv`（需要 libuv）与裸 TCP（`socket.tcp/connect/select`）没有移植，走 `rt.*` / `net.*` / `mcp.*`。
 - 服务端（MCP 互联、操控电脑的那一半）另开仓库：`xiaozhi-claw-pc`。
 
 ---
@@ -379,9 +402,9 @@ img info
 ```
 agent: selftest begin
 ...  [ ok ] partition /runtime ...
-...  [ ok ] disp.panel 240x320
+...  [ ok ] disp.panel 128x32
 ...  [ ok ] sys.exec rc=0
-...  [ ok ] ui.mount
+...  [ ok ] ui.begin/fill/rect/flush/finish
 ...  [ ok ] audio.tone
 ...  [ ok ] mem note
 agent: selftest end

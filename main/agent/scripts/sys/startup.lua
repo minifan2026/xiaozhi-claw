@@ -3,18 +3,22 @@
 -- C 只做一件事：把硬件事实写成 /data/sysinfo.txt，然后执行这个文件。
 -- 剩下"开机之后干什么"全在这里用 Lua 内联说清楚：
 --   1) 读 /data/sysinfo.txt，摊成全局 SYS 表，别的 Lua 模块直接查
---   2) 屏幕默认交给小智原生 UI 自己设计，我们只在显式要求时接管：
---      - /data/ui.mode 里写一行 overlay
---      - 或 /sys/panel_<w>x<h>.lua 里声明 M.auto = true
+--   2) 屏幕默认交给小智原生 UI 自己设计，我们一个像素都不多画：
+--      想接管整屏就自己放 /sys/panel_<w>x<h>.lua 并声明 M.auto = true
+--      （或 /data/ui.mode 写一行 overlay）；否则纯原生，没有"额外 UI"层
 --   3) 每开一次机往 /data/boot.log 记一行（谁、什么芯片、多大 flash、什么屏）
 --
 -- 这样一来：屏驱不再编进固件，换屏只是往 /runtime/display 或 /sys 放一个 Lua；
 -- 同一个镜像只要是 ESP32-S3 就能跑，屏和板子的差异全在这儿消化。
-local M = { version = "1.4.0" }
+local M = { version = "1.6.0" }
 
 -- 标准库自检：__libs_ready 由 C 侧（agent_engine.cc kStdlibSetup）填空，
 -- 这里只负责把结果写进开机日志，方便串口一眼看出缺哪个库。
 local function libs_report()
+    -- /runtime 挂上之后才能 find 到纯 Lua 的库，所以每次报之前重探一次
+    if type(rawget(_G, "__libs_probe")) == "function" then
+        pcall(_G.__libs_probe)
+    end
     local ready = rawget(_G, "__libs_ready")
     if type(ready) ~= "table" then return "libs=?" end
     local ok, missing = {}, {}
@@ -58,8 +62,10 @@ function M.sysinfo()
     return t
 end
 
--- 屏幕策略：默认 native（不覆盖，让小智自己的 UI 画）
--- 显式 overlay（/data/ui.mode = overlay）或 panel 模块声明 auto 时，才加载接管脚本
+-- 屏幕策略：默认 native（不覆盖，让小智自己的 UI 画，也不叠任何"额外 UI"层）
+-- 只有你自己写了一个屏驱模块（/sys/panel_<w>x<h>.lua 或 /runtime/display/panel_<w>x<h>.lua，
+-- 里面对 canvas 调 ui.begin/fill/text/flush）并且声明 M.auto = true，或 /data/ui.mode 写
+-- overlay，才会加载它。没有就纯原生，一个像素都不多画。
 function M.display()
     local info = M.sysinfo()
     local w, h = tonumber(info.panel_w) or 0, tonumber(info.panel_h) or 0
@@ -81,17 +87,7 @@ function M.display()
         end
     end
 
-    if overlay then
-        local ok, adapter = pcall(dofile, "/runtime/display/adapter.lua")
-        if ok and type(adapter) == "table" and type(adapter.apply) == "function" then
-            local ok2, err = pcall(adapter.apply)
-            if ok2 then return "adapter(overlay)" end
-            return "adapter err: " .. tostring(err)
-        end
-        return "overlay: 没有可用显示模块"
-    end
-
-    -- 默认路线：不挂任何布局，原生 UI 独占屏幕
+    -- 默认路线：不挂任何东西，原生 UI 独占屏幕
     return string.format("native(xiaozhi) %dx%d", w, h)
 end
 
@@ -117,7 +113,9 @@ end
 -- 首次开机做一次"标准库真调用"体检：写 /data/libcheck.txt，再写 .done 免得每次开机都跑。
 -- 这不是给 agent 看的，是给串口/人看的：哪个库能真跑，一看文件就知道。
 function M.libcheck()
-    if io.open("/data/libcheck.v3.done", "r") then return "libcheck skipped" end
+    -- done 标记带上本脚本版本：固件升级换了一版库，就该重查一次，而不是永远 skip
+    local done_path = "/data/libcheck." .. M.version .. ".done"
+    if io.open(done_path, "r") then return "libcheck skipped" end
     local ok, mod = pcall(dofile, "/runtime/tools/libs.lua")
     if not ok or type(mod) ~= "table" or type(mod.run) ~= "function" then
         return "libcheck unavailable"
@@ -129,7 +127,7 @@ function M.libcheck()
         f:write(text, "\n")
         f:close()
     end
-    local done = io.open("/data/libcheck.v3.done", "w")
+    local done = io.open(done_path, "w")
     if done then
         done:write(os.date("%Y-%m-%d %H:%M:%S"), "\n")
         done:close()
@@ -144,7 +142,7 @@ function M.libcheck()
     end
     -- 只有全过才写 .done：有失败就下次开机继续报，别让问题安静下去
     if fails == 0 then
-        local done = io.open("/data/libcheck.v3.done", "w")
+        local done = io.open(done_path, "w")
         if done then
             done:write(os.date("%Y-%m-%d %H:%M:%S"), "\n")
             done:close()

@@ -35,12 +35,22 @@ add(rt.fs.exists("/runtime/tools/install.lua"), "install.lua seeded")
 local oke, r = pcall(sys.exec, "/runtime/tools/ping.lua")
 add(oke, "sys.exec(ping.lua)", oke and type(r) or r)
 
--- 5) 屏幕适配 + 布局挂载
-local oka, applied = pcall(function()
-    local adapter = sys.exec("/runtime/display/adapter.lua")
-    return adapter.apply()
-end)
-add(oka and applied ~= nil, "adapter.apply -> ui.mount", oka and (applied and applied.key) or applied)
+-- 5) 屏幕：只验事实 + canvas 画一帧（不再有布局覆盖层）
+if disp and disp.panel then
+    local oks, sz = pcall(ui.size)
+    add(oks, "ui.size", oks and string.format("%dx%d", sz.width, sz.height) or sz)
+    local okc, r = pcall(function()
+        ui.begin()
+        ui.fill(0x0000)
+        ui.rect(0, 0, 8, 8, 0xFFFF)
+        ui.flush()
+        ui.finish()
+        return "canvas ok"
+    end)
+    add(okc, "ui.begin/fill/rect/flush/finish", okc and r or r)
+else
+    add(false, "disp.panel", "no display bindings")
+end
 
 -- 6) 声音：一声短哔
 if audio then

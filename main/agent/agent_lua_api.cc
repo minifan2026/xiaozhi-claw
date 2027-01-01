@@ -23,6 +23,7 @@
 #include <esp_chip_info.h>
 #include <esp_heap_caps.h>
 #include <esp_http_client.h>
+#include <esp_crt_bundle.h>
 #include <esp_log.h>
 #include <esp_system.h>
 #include <esp_rom_sys.h>
@@ -665,51 +666,111 @@ int l_net_probe(lua_State* L) {
 // HTTP：GET/POST，返回 {status=, body=}
 struct HttpCollector {
     std::string body;
+    bool truncated = false;
 };
 
 esp_err_t HttpEventHandler(esp_http_client_event_t* evt) {
     auto* collector = static_cast<HttpCollector*>(evt->user_data);
     if (evt->event_id == HTTP_EVENT_ON_DATA && collector != nullptr && evt->data != nullptr) {
-        if (collector->body.size() < 32 * 1024) {
-            collector->body.append(static_cast<const char*>(evt->data),
-                                   static_cast<size_t>(evt->data_len));
+        constexpr size_t kMaxBody = 64 * 1024;
+        if (collector->body.size() < kMaxBody) {
+            size_t room = kMaxBody - collector->body.size();
+            size_t n = static_cast<size_t>(evt->data_len);
+            if (n > room) {
+                n = room;
+                collector->truncated = true;
+            }
+            collector->body.append(static_cast<const char*>(evt->data), n);
+        } else {
+            collector->truncated = true;
         }
+    } else if (evt->event_id == HTTP_EVENT_ON_CONNECTED) {
+        ESP_LOGD("agent_net", "http connected");
+    } else if (evt->event_id == HTTP_EVENT_ERROR) {
+        ESP_LOGW("agent_net", "http transport error");
     }
     return ESP_OK;
 }
 
-// 参数顺序两种写法都收：
+// https 默认走 IDF 自带的根证书包（CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y）。
+// net.insecure(true) 可以临时关掉校验，用于自签名的内网服务 —— 默认永远是校验的。
+static bool g_http_insecure = false;
+
+int l_net_insecure(lua_State* L) {
+    if (lua_isnoneornil(L, 1)) {
+        lua_pushboolean(L, g_http_insecure);
+        return 1;
+    }
+    g_http_insecure = lua_toboolean(L, 1) != 0;
+    lua_pushboolean(L, g_http_insecure);
+    return 1;
+}
+
+// net.http 三种写法都收：
 //   net.http(url[, method[, body[, headers[, timeout]]]])
-//   net.http(method, url[, body[, headers[, timeout]]])   ← Lua 侧习惯写法
+//   net.http(method, url[, body[, headers[, timeout]]])    ← Lua 侧习惯写法
+//   net.http{ url=, method=, body=, headers={}, timeout=, insecure= }
+// https 默认挂 IDF 根证书包做校验；insecure=true 或 net.insecure(true) 才关校验（自签名内网用）。
 int l_net_http(lua_State* L) {
-    const char* a1 = luaL_checkstring(L, 1);
-    const char* a2 = luaL_optstring(L, 2, "");
     auto is_method = [](const char* s) {
         return s != nullptr && (strcasecmp(s, "GET") == 0 || strcasecmp(s, "POST") == 0 ||
                                 strcasecmp(s, "PUT") == 0 || strcasecmp(s, "DELETE") == 0 ||
                                 strcasecmp(s, "HEAD") == 0);
     };
-    const char* url = a1;
+
+    const char* url = nullptr;
     const char* method = "GET";
-    int body_index = 3;
-    if (is_method(a1) && a2[0] != '\0') {
-        method = a1;
-        url = a2;
-        body_index = 3;
-    } else if (is_method(a2)) {
-        method = a2;
-    }
-    const char* body = luaL_optstring(L, body_index, "");
-    bool has_headers = lua_istable(L, body_index + 1);
-    int headers_index = body_index + 1;
+    const char* body = "";
+    int headers_index = 0;
     int timeout_ms = 8000;
-    if (lua_isnumber(L, body_index + 2)) {
-        timeout_ms = static_cast<int>(lua_tointeger(L, body_index + 2));
-        if (timeout_ms < 1000) {
-            timeout_ms = 1000;
-        } else if (timeout_ms > 60000) {
-            timeout_ms = 60000;
+    bool table_insecure = false;
+
+    if (lua_istable(L, 1)) {
+        lua_getfield(L, 1, "url");
+        if (lua_isstring(L, -1)) url = lua_tostring(L, -1);
+        lua_pop(L, 1);
+        lua_getfield(L, 1, "method");
+        if (lua_isstring(L, -1)) method = lua_tostring(L, -1);
+        lua_pop(L, 1);
+        lua_getfield(L, 1, "body");
+        if (lua_isstring(L, -1)) body = lua_tostring(L, -1);
+        lua_pop(L, 1);
+        lua_getfield(L, 1, "insecure");
+        table_insecure = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+        lua_getfield(L, 1, "timeout");
+        if (lua_isnumber(L, -1)) timeout_ms = static_cast<int>(lua_tointeger(L, -1));
+        lua_pop(L, 1);
+        lua_getfield(L, 1, "headers");
+        if (lua_istable(L, -1)) {
+            headers_index = lua_gettop(L);   // 留在栈上给后面取头
+        } else {
+            lua_pop(L, 1);
         }
+        if (url == nullptr) {
+            lua_pushnil(L);
+            lua_pushstring(L, "http: 表写法缺少 url");
+            return 2;
+        }
+    } else {
+        const char* a1 = luaL_checkstring(L, 1);
+        const char* a2 = luaL_optstring(L, 2, "");
+        if (is_method(a1) && a2[0] != '\0') {
+            method = a1;
+            url = a2;
+        } else {
+            url = a1;
+            if (is_method(a2)) method = a2;
+        }
+        body = luaL_optstring(L, 3, "");
+        if (lua_istable(L, 4)) headers_index = 4;
+        if (lua_isnumber(L, 5)) timeout_ms = static_cast<int>(lua_tointeger(L, 5));
+        else if (!is_method(a2) && lua_isnumber(L, 4)) timeout_ms = static_cast<int>(lua_tointeger(L, 4));
+    }
+    if (timeout_ms < 1000) {
+        timeout_ms = 1000;
+    } else if (timeout_ms > 60000) {
+        timeout_ms = 60000;
     }
 
     HttpCollector collector;
@@ -719,6 +780,12 @@ int l_net_http(lua_State* L) {
     config.disable_auto_redirect = false;
     config.event_handler = HttpEventHandler;
     config.user_data = &collector;
+    // https：默认挂 IDF 根证书包，否则校验必然失败（这是之前 https 一直不通的根因）
+    bool insecure = g_http_insecure || table_insecure;
+    if (!insecure && url != nullptr && strncasecmp(url, "https://", 8) == 0) {
+        config.crt_bundle_attach = esp_crt_bundle_attach;
+    }
+    config.skip_cert_common_name_check = insecure;
 
     esp_http_client_handle_t client = esp_http_client_init(&config);
     if (client == nullptr) {
@@ -727,7 +794,7 @@ int l_net_http(lua_State* L) {
     }
 
     // 头表：{"Key" = "Value"}；值可以是字符串或数字
-    if (has_headers) {
+    if (headers_index > 0) {
         lua_pushnil(L);
         while (lua_next(L, headers_index) != 0) {
             if (lua_isstring(L, -2) && lua_isstring(L, -1)) {
@@ -739,11 +806,18 @@ int l_net_http(lua_State* L) {
 
     if (strcasecmp(method, "POST") == 0) {
         esp_http_client_set_method(client, HTTP_METHOD_POST);
-        if (!has_headers || lua_getfield(L, headers_index, "Content-Type") == LUA_TNIL) {
-            esp_http_client_set_header(client, "Content-Type", "application/json");
+        bool has_ct = false;
+        if (headers_index > 0) {
+            lua_pushnil(L);
+            while (lua_next(L, headers_index) != 0) {
+                if (lua_isstring(L, -2) && strcasecmp(lua_tostring(L, -2), "Content-Type") == 0) {
+                    has_ct = true;
+                }
+                lua_pop(L, 1);
+            }
         }
-        if (has_headers) {
-            lua_pop(L, 1);
+        if (!has_ct) {
+            esp_http_client_set_header(client, "Content-Type", "application/json");
         }
         esp_http_client_set_post_field(client, body, static_cast<int>(strlen(body)));
     } else if (strcasecmp(method, "PUT") == 0) {
@@ -762,7 +836,12 @@ int l_net_http(lua_State* L) {
     esp_http_client_cleanup(client);
 
     if (err != ESP_OK) {
-        PushError(L, std::string("http failed: ") + esp_err_to_name(err));
+        std::string msg = std::string("http failed: ") + esp_err_to_name(err);
+        if (status > 0) msg += " (status " + std::to_string(status) + ")";
+        if (config.crt_bundle_attach == nullptr && strncasecmp(url, "https://", 8) == 0) {
+            msg += " [insecure 模式，未校验证书]";
+        }
+        PushError(L, msg);
         return 2;
     }
 
@@ -771,6 +850,14 @@ int l_net_http(lua_State* L) {
     lua_setfield(L, -2, "status");
     lua_pushlstring(L, collector.body.data(), collector.body.size());
     lua_setfield(L, -2, "body");
+    lua_pushboolean(L, collector.truncated);
+    lua_setfield(L, -2, "truncated");
+    lua_pushstring(L, url);
+    lua_setfield(L, -2, "url");
+    if (strncasecmp(url, "https://", 8) == 0) {
+        lua_pushboolean(L, 1);
+        lua_setfield(L, -2, "tls");
+    }
     return 1;
 }
 
@@ -1067,6 +1154,7 @@ void LuaEngine::InstallBindings() {
     };
     static const luaL_Reg net_fns[] = {
         {"http", l_net_http},
+        {"insecure", l_net_insecure},
         {"probe", l_net_probe},
         {"dns", l_net_dns},
         {nullptr, nullptr},

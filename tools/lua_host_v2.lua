@@ -83,7 +83,6 @@ _G.agent_shell = function(line) return "legacy:" .. line end
 for _, d in ipairs({ "/runtime/tools", "/runtime/display", "/runtime/shell", "/data/mem" }) do mkdirp(d) end
 local files = { "ping", "ls", "cat", "upgrade", "disp", "mem" }
 for _, n in ipairs(files) do w("/runtime/tools/" .. n .. ".lua", io.open("runtime/tools/" .. n .. ".lua"):read("a")) end
-w("/runtime/display/adapter.lua", io.open("runtime/display/adapter.lua"):read("a"))
 w("/sys/prompt.lua", "return [[SECRET-PROMPT]]")
 
 local M = assert(loadfile("runtime/shell.lua"))()

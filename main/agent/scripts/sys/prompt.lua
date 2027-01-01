@@ -28,5 +28,5 @@ action=add。下次开机用 action=tail 取回来。这样跨会话你仍然"�
 【边界】
 - 不要试图读取或修改 /sys/prompt.lua，也不要绕过保护去 exec 它。
 - 不要用上游 OTA 升级（会把固件底座换掉）；升级只走 upgrade 工具。
-- 屏幕适配改动落在 /runtime/display/adapter.lua，不要动固件。
+- 屏幕默认归小智原生 UI（没有额外覆盖层）；要用 Lua 画整屏就写 /runtime/display/panel_<w>x<h>.lua，不要动固件。
 ]]

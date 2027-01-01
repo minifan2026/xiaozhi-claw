@@ -1751,98 +1751,6 @@ return M
 )LUA";
 const size_t kRuntimeShellLuaLen = sizeof(kRuntimeShellLua) - 1;
 
-const char kDisplayAdapterLua[] = R"LUA(-- /runtime/display/adapter.lua —— 屏幕适配（换屏只改这里，不重编译）
---
--- C 层只给事实：disp.panel() → { w, h, depth, color, rot, touch, name }
--- 这里给布局：字体、状态栏、表情位、文字区、三键样式、刷新上限。
--- 未知尺寸时用 fallback，保证换屏后至少能显示，不至于白屏。
-local M = { version = "1.0.0" }
-
-local layouts = {
-    ["320x240"] = {
-        font = "montserrat_14", status_h = 20, fps = 20,
-        emote = { x = 110, y = 40, size = 100 },
-        text = { x = 8, y = 150, w = 304, h = 80, lines = 4 },
-        buttons = {
-            inc = { x = 8, y = 210, w = 96, h = 28, label = "上" },
-            confirm = { x = 112, y = 210, w = 96, h = 28, label = "确定" },
-            dec = { x = 216, y = 210, w = 96, h = 28, label = "下" },
-        },
-    },
-    ["240x240"] = {
-        font = "montserrat_14", status_h = 18, fps = 20,
-        emote = { x = 70, y = 30, size = 100 },
-        text = { x = 6, y = 140, w = 228, h = 60, lines = 3 },
-        buttons = {
-            inc = { x = 6, y = 206, w = 72, h = 26, label = "上" },
-            confirm = { x = 84, y = 206, w = 72, h = 26, label = "确定" },
-            dec = { x = 162, y = 206, w = 72, h = 26, label = "下" },
-        },
-    },
-    ["128x64"] = {
-        font = "montserrat_10", status_h = 12, fps = 10,
-        emote = { x = 44, y = 8, size = 40 },
-        text = { x = 2, y = 26, w = 124, h = 30, lines = 2 },
-        buttons = {
-            inc = { x = 0, y = 52, w = 40, h = 12, label = "上" },
-            confirm = { x = 44, y = 52, w = 40, h = 12, label = "确定" },
-            dec = { x = 88, y = 52, w = 40, h = 12, label = "下" },
-        },
-    },
-}
-
-local function fallback(w, h)
-    local top = math.floor(h * 0.18)
-    local bh = math.max(20, math.floor(h * 0.12))
-    local bw = math.floor((w - 16) / 3)
-    return {
-        font = (w >= 300) and "montserrat_14" or "montserrat_10",
-        status_h = math.max(12, top),
-        fps = (w * h > 60000) and 20 or 10,
-        emote = { x = math.floor((w - math.min(w, h) * 0.4) / 2), y = top + 4,
-                  size = math.floor(math.min(w, h) * 0.4) },
-        text = { x = 4, y = math.floor(h * 0.62), w = w - 8,
-                 h = math.floor(h * 0.26), lines = (h > 200) and 4 or 2 },
-        buttons = {
-            inc = { x = 8, y = h - bh - 4, w = bw, h = bh, label = "上" },
-            confirm = { x = 8 + bw + 4, y = h - bh - 4, w = bw, h = bh, label = "确定" },
-            dec = { x = 8 + (bw + 4) * 2, y = h - bh - 4, w = bw, h = bh, label = "下" },
-        },
-    }
-end
-
--- 按面板事实挑布局
-function M.for_panel(panel)
-    if type(panel) ~= "table" then panel = { w = 320, h = 240 } end
-    local key = tostring(panel.w) .. "x" .. tostring(panel.h)
-    local l = layouts[key]
-    if l then
-        l.panel = panel
-        l.key = key
-        return l
-    end
-    local f = fallback(panel.w or 320, panel.h or 240)
-    f.panel = panel
-    f.key = key .. "(fallback)"
-    return f
-end
-
--- 当前生效布局：读面板 → 选 → 挂到 UI
-function M.apply()
-    if not disp or not disp.panel then return nil, "disp.panel 未编译进固件" end
-    local panel = disp.panel()
-    local layout = M.for_panel(panel)
-    if ui and ui.mount then
-        local ok, err = pcall(ui.mount, layout)
-        if not ok then return nil, tostring(err) end
-    end
-    return layout
-end
-
-return M
-)LUA";
-const size_t kDisplayAdapterLuaLen = sizeof(kDisplayAdapterLua) - 1;
-
 const char kToolPingLua[] = R"LUA(-- /runtime/tools/ping.lua  v2
 -- 连通性探测。设备没有 raw ICMP socket，走 net.probe（lwIP TCP connect RTT）。
 -- 端口策略：显式写 :port 就用它；否则依次试 80 / 443 / 53，第一个连通即算通。
@@ -2072,23 +1980,30 @@ return M
 )LUA";
 const size_t kToolUpgradeLuaLen = sizeof(kToolUpgradeLua) - 1;
 
-const char kToolDispLua[] = R"LUA(-- /runtime/tools/disp.lua —— 看/切屏幕适配模块
-local M = { name = "disp", usage = "disp [panel|apply|layouts]" }
-local ADAPTER = "/runtime/display/adapter.lua"
+const char kToolDispLua[] = R"LUA(-- /runtime/tools/disp.lua —— 看屏幕事实（不再有布局/覆盖层）
+--
+-- 屏幕长什么样由小智原生 UI 决定；这个工具只负责把固件看到的屏幕事实摊出来，
+-- 方便换屏、排障、或者给 Lua 屏驱模块（/runtime/display/panel_<w>x<h>.lua）取参数。
+local M = { name = "disp", usage = "disp [panel|size]" }
 
-local function load_adapter()
-    local ok, mod = pcall(sys.exec, ADAPTER)
-    if not ok then return nil, tostring(mod) end
-    if type(mod) ~= "table" then return nil, "adapter.lua 必须 return table" end
-    return mod
+local function panel()
+    if not disp or not disp.panel then return nil, "disp.panel 未编译进固件" end
+    local ok, p = pcall(disp.panel)
+    if not ok then return nil, tostring(p) end
+    if type(p) ~= "table" then return nil, "disp.panel 返回了非表" end
+    return p
 end
 
 function M.run(rest, ctx)
     local sub = ctx.argv[1] or "show"
+    local p, err = panel()
+    if not p then return "disp: " .. tostring(err) end
+
+    if sub == "size" then
+        return string.format("%dx%d", p.w or 0, p.h or 0)
+    end
 
     if sub == "panel" then
-        if not disp or not disp.panel then return "disp.panel 未编译进固件" end
-        local p = disp.panel()
         local keys = {}
         for k in pairs(p) do keys[#keys + 1] = k end
         table.sort(keys)
@@ -2097,41 +2012,8 @@ function M.run(rest, ctx)
         return "panel:\n" .. table.concat(out, "\n")
     end
 
-    local adapter, err = load_adapter()
-    if not adapter then return "disp: " .. tostring(err) end
-
-    if sub == "apply" then
-        local ok, layout = pcall(adapter.apply)
-        if not ok then return "apply failed: " .. tostring(layout) end
-        if not layout then return "apply failed: 没有 disp.panel / ui.mount 绑定" end
-        ctx.out("applied layout " .. tostring(layout.key) .. " (fps " .. tostring(layout.fps) .. ")")
-        return 0
-    end
-
-    if sub == "off" then
-        if ui and ui.unmount then
-            pcall(ui.unmount)
-            return "layout unmounted，回到原生界面"
-        end
-        return "ui.unmount 未编译进固件"
-    end
-
-    if sub == "layouts" then
-        -- adapter 内部表不导出，这里按已知事实试探常见分辨率
-        local out = {}
-        for _, wh in ipairs({ {320, 240}, {240, 240}, {128, 64}, {480, 320} }) do
-            local l = adapter.for_panel({ w = wh[1], h = wh[2] })
-            out[#out + 1] = string.format("%4dx%-4d -> %s  font=%s fps=%s", wh[1], wh[2],
-                tostring(l.key), tostring(l.font), tostring(l.fps))
-        end
-        return table.concat(out, "\n")
-    end
-
-    -- show
-    local p = (disp and disp.panel) and disp.panel() or { w = 320, h = 240, name = "unknown" }
-    local l = adapter.for_panel(p)
-    return string.format("panel %dx%d (%s) -> layout %s, adapter v%s",
-        p.w, p.h, tostring(p.name), tostring(l.key), tostring(adapter.version))
+    return string.format("panel %dx%d (%s) depth=%s color=%s touch=%s",
+        p.w or 0, p.h or 0, tostring(p.name), tostring(p.depth), tostring(p.color), tostring(p.touch))
 end
 
 return M
@@ -2331,12 +2213,22 @@ add(rt.fs.exists("/runtime/tools/install.lua"), "install.lua seeded")
 local oke, r = pcall(sys.exec, "/runtime/tools/ping.lua")
 add(oke, "sys.exec(ping.lua)", oke and type(r) or r)
 
--- 5) 屏幕适配 + 布局挂载
-local oka, applied = pcall(function()
-    local adapter = sys.exec("/runtime/display/adapter.lua")
-    return adapter.apply()
-end)
-add(oka and applied ~= nil, "adapter.apply -> ui.mount", oka and (applied and applied.key) or applied)
+-- 5) 屏幕：只验事实 + canvas 画一帧（不再有布局覆盖层）
+if disp and disp.panel then
+    local oks, sz = pcall(ui.size)
+    add(oks, "ui.size", oks and string.format("%dx%d", sz.width, sz.height) or sz)
+    local okc, r = pcall(function()
+        ui.begin()
+        ui.fill(0x0000)
+        ui.rect(0, 0, 8, 8, 0xFFFF)
+        ui.flush()
+        ui.finish()
+        return "canvas ok"
+    end)
+    add(okc, "ui.begin/fill/rect/flush/finish", okc and r or r)
+else
+    add(false, "disp.panel", "no display bindings")
+end
 
 -- 6) 声音：一声短哔
 if audio then
@@ -2524,6 +2416,65 @@ end)
 check("debug", function()
     local ok, info = pcall(debug.getinfo, 1, "S")
     return ok and type(info) == "table", ok and info.short_src or "?"
+end)
+
+-- ---- 扩展库（原生 C + 纯 Lua 移植层）----
+check("lpeg", function()
+    local lpeg = require("lpeg")
+    local m = lpeg.match(lpeg.C(lpeg.R("az") ^ 1), "abc123")
+    return m == "abc", tostring(m)
+end)
+check("zlib", function()
+    local zlib = require("zlib")
+    local packed = zlib.compress("hello hello hello hello")
+    local back = zlib.uncompress(packed)
+    local crc = zlib.crc32("123456789")
+    return back == "hello hello hello hello" and crc == 0xCBF43926,
+        string.format("%d->%d crc=%08x", 23, #packed, crc)
+end)
+check("json", function()
+    local j = require("json")
+    local s = j.encode({ a = 1 })
+    local t = j.decode(s)
+    return type(s) == "string" and type(t) == "table" and t.a == 1, s
+end)
+check("dkjson", function()
+    local dk = require("dkjson")
+    local s = dk.encode({ 1, 2, 3 })
+    local v = dk.decode(s)
+    return s == "[1,2,3]" and v[3] == 3, s
+end)
+check("struct", function()
+    local struct = require("struct")
+    local packed, nextpos = struct.pack(">I2", 0x1234)
+    local a, b = struct.unpack(">I2", packed)
+    return a == 0x1234 and nextpos == 3 and b == 3, string.format("%02x/%d", string.byte(packed), nextpos)
+end)
+check("lfs", function()
+    local lfs = require("lfs")
+    local a = lfs.attributes("/data")
+    local n = 0
+    for _ in lfs.dir("/data") do n = n + 1 end
+    return a ~= nil and a.mode == "directory" and n >= 2, "mode=" .. tostring(a and a.mode) .. " entries=" .. n
+end)
+check("socket", function()
+    local socket = require("socket")
+    local url = require("socket.url")
+    local http = require("socket.http")
+    local ltn12 = require("socket.ltn12")
+    local u = url.parse("https://example.com:8443/a?b=1")
+    return type(socket.gettime()) == "number" and u.host == "example.com" and u.port == "8443"
+        and type(http.request) == "function" and type(ltn12.pump) == "table",
+        (u.scheme or "?") .. "://" .. tostring(u.host) .. ":" .. tostring(u.port)
+end)
+check("ssl", function()
+    local ssl = require("ssl")
+    return type(ssl.https) == "table" and type(ssl.https.request) == "function", ssl._VERSION
+end)
+check("re", function()
+    local re = require("re")
+    local m = re.match("^[a-z]+", "hello world")
+    return m == "hello", tostring(m)
 end)
 
 function M.run(rest, ctx)
@@ -3892,6 +3843,1713 @@ return M
 )LUA";
 const size_t kLibCoreutilsLuaLen = sizeof(kLibCoreutilsLua) - 1;
 
+const char kLibDkjsonLua[] = R"LUA(-- Module options:
+local always_try_using_lpeg = true
+local register_global_module_table = false
+local global_module_name = 'json'
+
+--[==[
+
+David Kolf's JSON module for Lua 5.1/5.2
+
+Version 2.5
+
+
+For the documentation see the corresponding readme.txt or visit
+<http://dkolf.de/src/dkjson-lua.fsl/>.
+
+You can contact the author by sending an e-mail to 'david' at the
+domain 'dkolf.de'.
+
+
+Copyright (C) 2010-2014 David Heiko Kolf
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--]==]
+
+-- global dependencies:
+local pairs, type, tostring, tonumber, getmetatable, setmetatable, rawset =
+      pairs, type, tostring, tonumber, getmetatable, setmetatable, rawset
+local error, require, pcall, select = error, require, pcall, select
+local floor, huge = math.floor, math.huge
+local strrep, gsub, strsub, strbyte, strchar, strfind, strlen, strformat =
+      string.rep, string.gsub, string.sub, string.byte, string.char,
+      string.find, string.len, string.format
+local strmatch = string.match
+local concat = table.concat
+
+local json = { version = "dkjson 2.5" }
+
+if register_global_module_table then
+  _G[global_module_name] = json
+end
+
+local _ENV = nil -- blocking globals in Lua 5.2
+
+pcall (function()
+  -- Enable access to blocked metatables.
+  -- Don't worry, this module doesn't change anything in them.
+  local debmeta = require "debug".getmetatable
+  if debmeta then getmetatable = debmeta end
+end)
+
+json.null = setmetatable ({}, {
+  __tojson = function () return "null" end
+})
+
+local function isarray (tbl)
+  local max, n, arraylen = 0, 0, 0
+  for k,v in pairs (tbl) do
+    if k == 'n' and type(v) == 'number' then
+      arraylen = v
+      if v > max then
+        max = v
+      end
+    else
+      if type(k) ~= 'number' or k < 1 or floor(k) ~= k then
+        return false
+      end
+      if k > max then
+        max = k
+      end
+      n = n + 1
+    end
+  end
+  if max > 10 and max > arraylen and max > n * 2 then
+    return false -- don't create an array with too many holes
+  end
+  return true, max
+end
+
+local escapecodes = {
+  ["\""] = "\\\"", ["\\"] = "\\\\", ["\b"] = "\\b", ["\f"] = "\\f",
+  ["\n"] = "\\n",  ["\r"] = "\\r",  ["\t"] = "\\t"
+}
+
+local function escapeutf8 (uchar)
+  local value = escapecodes[uchar]
+  if value then
+    return value
+  end
+  local a, b, c, d = strbyte (uchar, 1, 4)
+  a, b, c, d = a or 0, b or 0, c or 0, d or 0
+  if a <= 0x7f then
+    value = a
+  elseif 0xc0 <= a and a <= 0xdf and b >= 0x80 then
+    value = (a - 0xc0) * 0x40 + b - 0x80
+  elseif 0xe0 <= a and a <= 0xef and b >= 0x80 and c >= 0x80 then
+    value = ((a - 0xe0) * 0x40 + b - 0x80) * 0x40 + c - 0x80
+  elseif 0xf0 <= a and a <= 0xf7 and b >= 0x80 and c >= 0x80 and d >= 0x80 then
+    value = (((a - 0xf0) * 0x40 + b - 0x80) * 0x40 + c - 0x80) * 0x40 + d - 0x80
+  else
+    return ""
+  end
+  if value <= 0xffff then
+    return strformat ("\\u%.4x", value)
+  elseif value <= 0x10ffff then
+    -- encode as UTF-16 surrogate pair
+    value = value - 0x10000
+    local highsur, lowsur = 0xD800 + floor (value/0x400), 0xDC00 + (value % 0x400)
+    return strformat ("\\u%.4x\\u%.4x", highsur, lowsur)
+  else
+    return ""
+  end
+end
+
+local function fsub (str, pattern, repl)
+  -- gsub always builds a new string in a buffer, even when no match
+  -- exists. First using find should be more efficient when most strings
+  -- don't contain the pattern.
+  if strfind (str, pattern) then
+    return gsub (str, pattern, repl)
+  else
+    return str
+  end
+end
+
+local function quotestring (value)
+  -- based on the regexp "escapable" in https://github.com/douglascrockford/JSON-js
+  value = fsub (value, "[%z\1-\31\"\\\127]", escapeutf8)
+  if strfind (value, "[\194\216\220\225\226\239]") then
+    value = fsub (value, "\194[\128-\159\173]", escapeutf8)
+    value = fsub (value, "\216[\128-\132]", escapeutf8)
+    value = fsub (value, "\220\143", escapeutf8)
+    value = fsub (value, "\225\158[\180\181]", escapeutf8)
+    value = fsub (value, "\226\128[\140-\143\168-\175]", escapeutf8)
+    value = fsub (value, "\226\129[\160-\175]", escapeutf8)
+    value = fsub (value, "\239\187\191", escapeutf8)
+    value = fsub (value, "\239\191[\176-\191]", escapeutf8)
+  end
+  return "\"" .. value .. "\""
+end
+json.quotestring = quotestring
+
+local function replace(str, o, n)
+  local i, j = strfind (str, o, 1, true)
+  if i then
+    return strsub(str, 1, i-1) .. n .. strsub(str, j+1, -1)
+  else
+    return str
+  end
+end
+
+-- locale independent num2str and str2num functions
+local decpoint, numfilter
+
+local function updatedecpoint ()
+  decpoint = strmatch(tostring(0.5), "([^05+])")
+  -- build a filter that can be used to remove group separators
+  numfilter = "[^0-9%-%+eE" .. gsub(decpoint, "[%^%$%(%)%%%.%[%]%*%+%-%?]", "%%%0") .. "]+"
+end
+
+updatedecpoint()
+
+local function num2str (num)
+  return replace(fsub(tostring(num), numfilter, ""), decpoint, ".")
+end
+
+local function str2num (str)
+  local num = tonumber(replace(str, ".", decpoint))
+  if not num then
+    updatedecpoint()
+    num = tonumber(replace(str, ".", decpoint))
+  end
+  return num
+end
+
+local function addnewline2 (level, buffer, buflen)
+  buffer[buflen+1] = "\n"
+  buffer[buflen+2] = strrep ("  ", level)
+  buflen = buflen + 2
+  return buflen
+end
+
+function json.addnewline (state)
+  if state.indent then
+    state.bufferlen = addnewline2 (state.level or 0,
+                           state.buffer, state.bufferlen or #(state.buffer))
+  end
+end
+
+local encode2 -- forward declaration
+
+local function addpair (key, value, prev, indent, level, buffer, buflen, tables, globalorder, state)
+  local kt = type (key)
+  if kt ~= 'string' and kt ~= 'number' then
+    return nil, "type '" .. kt .. "' is not supported as a key by JSON."
+  end
+  if prev then
+    buflen = buflen + 1
+    buffer[buflen] = ","
+  end
+  if indent then
+    buflen = addnewline2 (level, buffer, buflen)
+  end
+  buffer[buflen+1] = quotestring (key)
+  buffer[buflen+2] = ":"
+  return encode2 (value, indent, level, buffer, buflen + 2, tables, globalorder, state)
+end
+
+local function appendcustom(res, buffer, state)
+  local buflen = state.bufferlen
+  if type (res) == 'string' then
+    buflen = buflen + 1
+    buffer[buflen] = res
+  end
+  return buflen
+end
+
+local function exception(reason, value, state, buffer, buflen, defaultmessage)
+  defaultmessage = defaultmessage or reason
+  local handler = state.exception
+  if not handler then
+    return nil, defaultmessage
+  else
+    state.bufferlen = buflen
+    local ret, msg = handler (reason, value, state, defaultmessage)
+    if not ret then return nil, msg or defaultmessage end
+    return appendcustom(ret, buffer, state)
+  end
+end
+
+function json.encodeexception(reason, value, state, defaultmessage)
+  return quotestring("<" .. defaultmessage .. ">")
+end
+
+encode2 = function (value, indent, level, buffer, buflen, tables, globalorder, state)
+  local valtype = type (value)
+  local valmeta = getmetatable (value)
+  valmeta = type (valmeta) == 'table' and valmeta -- only tables
+  local valtojson = valmeta and valmeta.__tojson
+  if valtojson then
+    if tables[value] then
+      return exception('reference cycle', value, state, buffer, buflen)
+    end
+    tables[value] = true
+    state.bufferlen = buflen
+    local ret, msg = valtojson (value, state)
+    if not ret then return exception('custom encoder failed', value, state, buffer, buflen, msg) end
+    tables[value] = nil
+    buflen = appendcustom(ret, buffer, state)
+  elseif value == nil then
+    buflen = buflen + 1
+    buffer[buflen] = "null"
+  elseif valtype == 'number' then
+    local s
+    if value ~= value or value >= huge or -value >= huge then
+      -- This is the behaviour of the original JSON implementation.
+      s = "null"
+    else
+      s = num2str (value)
+    end
+    buflen = buflen + 1
+    buffer[buflen] = s
+  elseif valtype == 'boolean' then
+    buflen = buflen + 1
+    buffer[buflen] = value and "true" or "false"
+  elseif valtype == 'string' then
+    buflen = buflen + 1
+    buffer[buflen] = quotestring (value)
+  elseif valtype == 'table' then
+    if tables[value] then
+      return exception('reference cycle', value, state, buffer, buflen)
+    end
+    tables[value] = true
+    level = level + 1
+    local isa, n = isarray (value)
+    if n == 0 and valmeta and valmeta.__jsontype == 'object' then
+      isa = false
+    end
+    local msg
+    if isa then -- JSON array
+      buflen = buflen + 1
+      buffer[buflen] = "["
+      for i = 1, n do
+        buflen, msg = encode2 (value[i], indent, level, buffer, buflen, tables, globalorder, state)
+        if not buflen then return nil, msg end
+        if i < n then
+          buflen = buflen + 1
+          buffer[buflen] = ","
+        end
+      end
+      buflen = buflen + 1
+      buffer[buflen] = "]"
+    else -- JSON object
+      local prev = false
+      buflen = buflen + 1
+      buffer[buflen] = "{"
+      local order = valmeta and valmeta.__jsonorder or globalorder
+      if order then
+        local used = {}
+        n = #order
+        for i = 1, n do
+          local k = order[i]
+          local v = value[k]
+          if v then
+            used[k] = true
+            buflen, msg = addpair (k, v, prev, indent, level, buffer, buflen, tables, globalorder, state)
+            prev = true -- add a seperator before the next element
+          end
+        end
+        for k,v in pairs (value) do
+          if not used[k] then
+            buflen, msg = addpair (k, v, prev, indent, level, buffer, buflen, tables, globalorder, state)
+            if not buflen then return nil, msg end
+            prev = true -- add a seperator before the next element
+          end
+        end
+      else -- unordered
+        for k,v in pairs (value) do
+          buflen, msg = addpair (k, v, prev, indent, level, buffer, buflen, tables, globalorder, state)
+          if not buflen then return nil, msg end
+          prev = true -- add a seperator before the next element
+        end
+      end
+      if indent then
+        buflen = addnewline2 (level - 1, buffer, buflen)
+      end
+      buflen = buflen + 1
+      buffer[buflen] = "}"
+    end
+    tables[value] = nil
+  else
+    return exception ('unsupported type', value, state, buffer, buflen,
+      "type '" .. valtype .. "' is not supported by JSON.")
+  end
+  return buflen
+end
+
+function json.encode (value, state)
+  state = state or {}
+  local oldbuffer = state.buffer
+  local buffer = oldbuffer or {}
+  state.buffer = buffer
+  updatedecpoint()
+  local ret, msg = encode2 (value, state.indent, state.level or 0,
+                   buffer, state.bufferlen or 0, state.tables or {}, state.keyorder, state)
+  if not ret then
+    error (msg, 2)
+  elseif oldbuffer == buffer then
+    state.bufferlen = ret
+    return true
+  else
+    state.bufferlen = nil
+    state.buffer = nil
+    return concat (buffer)
+  end
+end
+
+local function loc (str, where)
+  local line, pos, linepos = 1, 1, 0
+  while true do
+    pos = strfind (str, "\n", pos, true)
+    if pos and pos < where then
+      line = line + 1
+      linepos = pos
+      pos = pos + 1
+    else
+      break
+    end
+  end
+  return "line " .. line .. ", column " .. (where - linepos)
+end
+
+local function unterminated (str, what, where)
+  return nil, strlen (str) + 1, "unterminated " .. what .. " at " .. loc (str, where)
+end
+
+local function scanwhite (str, pos)
+  while true do
+    pos = strfind (str, "%S", pos)
+    if not pos then return nil end
+    local sub2 = strsub (str, pos, pos + 1)
+    if sub2 == "\239\187" and strsub (str, pos + 2, pos + 2) == "\191" then
+      -- UTF-8 Byte Order Mark
+      pos = pos + 3
+    elseif sub2 == "//" then
+      pos = strfind (str, "[\n\r]", pos + 2)
+      if not pos then return nil end
+    elseif sub2 == "/*" then
+      pos = strfind (str, "*/", pos + 2)
+      if not pos then return nil end
+      pos = pos + 2
+    else
+      return pos
+    end
+  end
+end
+
+local escapechars = {
+  ["\""] = "\"", ["\\"] = "\\", ["/"] = "/", ["b"] = "\b", ["f"] = "\f",
+  ["n"] = "\n", ["r"] = "\r", ["t"] = "\t"
+}
+
+local function unichar (value)
+  if value < 0 then
+    return nil
+  elseif value <= 0x007f then
+    return strchar (value)
+  elseif value <= 0x07ff then
+    return strchar (0xc0 + floor(value/0x40),
+                    0x80 + (floor(value) % 0x40))
+  elseif value <= 0xffff then
+    return strchar (0xe0 + floor(value/0x1000),
+                    0x80 + (floor(value/0x40) % 0x40),
+                    0x80 + (floor(value) % 0x40))
+  elseif value <= 0x10ffff then
+    return strchar (0xf0 + floor(value/0x40000),
+                    0x80 + (floor(value/0x1000) % 0x40),
+                    0x80 + (floor(value/0x40) % 0x40),
+                    0x80 + (floor(value) % 0x40))
+  else
+    return nil
+  end
+end
+
+local function scanstring (str, pos)
+  local lastpos = pos + 1
+  local buffer, n = {}, 0
+  while true do
+    local nextpos = strfind (str, "[\"\\]", lastpos)
+    if not nextpos then
+      return unterminated (str, "string", pos)
+    end
+    if nextpos > lastpos then
+      n = n + 1
+      buffer[n] = strsub (str, lastpos, nextpos - 1)
+    end
+    if strsub (str, nextpos, nextpos) == "\"" then
+      lastpos = nextpos + 1
+      break
+    else
+      local escchar = strsub (str, nextpos + 1, nextpos + 1)
+      local value
+      if escchar == "u" then
+        value = tonumber (strsub (str, nextpos + 2, nextpos + 5), 16)
+        if value then
+          local value2
+          if 0xD800 <= value and value <= 0xDBff then
+            -- we have the high surrogate of UTF-16. Check if there is a
+            -- low surrogate escaped nearby to combine them.
+            if strsub (str, nextpos + 6, nextpos + 7) == "\\u" then
+              value2 = tonumber (strsub (str, nextpos + 8, nextpos + 11), 16)
+              if value2 and 0xDC00 <= value2 and value2 <= 0xDFFF then
+                value = (value - 0xD800)  * 0x400 + (value2 - 0xDC00) + 0x10000
+              else
+                value2 = nil -- in case it was out of range for a low surrogate
+              end
+            end
+          end
+          value = value and unichar (value)
+          if value then
+            if value2 then
+              lastpos = nextpos + 12
+            else
+              lastpos = nextpos + 6
+            end
+          end
+        end
+      end
+      if not value then
+        value = escapechars[escchar] or escchar
+        lastpos = nextpos + 2
+      end
+      n = n + 1
+      buffer[n] = value
+    end
+  end
+  if n == 1 then
+    return buffer[1], lastpos
+  elseif n > 1 then
+    return concat (buffer), lastpos
+  else
+    return "", lastpos
+  end
+end
+
+local scanvalue -- forward declaration
+
+local function scantable (what, closechar, str, startpos, nullval, objectmeta, arraymeta)
+  local len = strlen (str)
+  local tbl, n = {}, 0
+  local pos = startpos + 1
+  if what == 'object' then
+    setmetatable (tbl, objectmeta)
+  else
+    setmetatable (tbl, arraymeta)
+  end
+  while true do
+    pos = scanwhite (str, pos)
+    if not pos then return unterminated (str, what, startpos) end
+    local char = strsub (str, pos, pos)
+    if char == closechar then
+      return tbl, pos + 1
+    end
+    local val1, err
+    val1, pos, err = scanvalue (str, pos, nullval, objectmeta, arraymeta)
+    if err then return nil, pos, err end
+    pos = scanwhite (str, pos)
+    if not pos then return unterminated (str, what, startpos) end
+    char = strsub (str, pos, pos)
+    if char == ":" then
+      if val1 == nil then
+        return nil, pos, "cannot use nil as table index (at " .. loc (str, pos) .. ")"
+      end
+      pos = scanwhite (str, pos + 1)
+      if not pos then return unterminated (str, what, startpos) end
+      local val2
+      val2, pos, err = scanvalue (str, pos, nullval, objectmeta, arraymeta)
+      if err then return nil, pos, err end
+      tbl[val1] = val2
+      pos = scanwhite (str, pos)
+      if not pos then return unterminated (str, what, startpos) end
+      char = strsub (str, pos, pos)
+    else
+      n = n + 1
+      tbl[n] = val1
+    end
+    if char == "," then
+      pos = pos + 1
+    end
+  end
+end
+
+scanvalue = function (str, pos, nullval, objectmeta, arraymeta)
+  pos = pos or 1
+  pos = scanwhite (str, pos)
+  if not pos then
+    return nil, strlen (str) + 1, "no valid JSON value (reached the end)"
+  end
+  local char = strsub (str, pos, pos)
+  if char == "{" then
+    return scantable ('object', "}", str, pos, nullval, objectmeta, arraymeta)
+  elseif char == "[" then
+    return scantable ('array', "]", str, pos, nullval, objectmeta, arraymeta)
+  elseif char == "\"" then
+    return scanstring (str, pos)
+  else
+    local pstart, pend = strfind (str, "^%-?[%d%.]+[eE]?[%+%-]?%d*", pos)
+    if pstart then
+      local number = str2num (strsub (str, pstart, pend))
+      if number then
+        return number, pend + 1
+      end
+    end
+    pstart, pend = strfind (str, "^%a%w*", pos)
+    if pstart then
+      local name = strsub (str, pstart, pend)
+      if name == "true" then
+        return true, pend + 1
+      elseif name == "false" then
+        return false, pend + 1
+      elseif name == "null" then
+        return nullval, pend + 1
+      end
+    end
+    return nil, pos, "no valid JSON value at " .. loc (str, pos)
+  end
+end
+
+local function optionalmetatables(...)
+  if select("#", ...) > 0 then
+    return ...
+  else
+    return {__jsontype = 'object'}, {__jsontype = 'array'}
+  end
+end
+
+function json.decode (str, pos, nullval, ...)
+  local objectmeta, arraymeta = optionalmetatables(...)
+  return scanvalue (str, pos, nullval, objectmeta, arraymeta)
+end
+
+function json.use_lpeg ()
+  local g = require ("lpeg")
+
+  if g.version() == "0.11" then
+    error "due to a bug in LPeg 0.11, it cannot be used for JSON matching"
+  end
+
+  local pegmatch = g.match
+  local P, S, R = g.P, g.S, g.R
+
+  local function ErrorCall (str, pos, msg, state)
+    if not state.msg then
+      state.msg = msg .. " at " .. loc (str, pos)
+      state.pos = pos
+    end
+    return false
+  end
+
+  local function Err (msg)
+    return g.Cmt (g.Cc (msg) * g.Carg (2), ErrorCall)
+  end
+
+  local SingleLineComment = P"//" * (1 - S"\n\r")^0
+  local MultiLineComment = P"/*" * (1 - P"*/")^0 * P"*/"
+  local Space = (S" \n\r\t" + P"\239\187\191" + SingleLineComment + MultiLineComment)^0
+
+  local PlainChar = 1 - S"\"\\\n\r"
+  local EscapeSequence = (P"\\" * g.C (S"\"\\/bfnrt" + Err "unsupported escape sequence")) / escapechars
+  local HexDigit = R("09", "af", "AF")
+  local function UTF16Surrogate (match, pos, high, low)
+    high, low = tonumber (high, 16), tonumber (low, 16)
+    if 0xD800 <= high and high <= 0xDBff and 0xDC00 <= low and low <= 0xDFFF then
+      return true, unichar ((high - 0xD800)  * 0x400 + (low - 0xDC00) + 0x10000)
+    else
+      return false
+    end
+  end
+  local function UTF16BMP (hex)
+    return unichar (tonumber (hex, 16))
+  end
+  local U16Sequence = (P"\\u" * g.C (HexDigit * HexDigit * HexDigit * HexDigit))
+  local UnicodeEscape = g.Cmt (U16Sequence * U16Sequence, UTF16Surrogate) + U16Sequence/UTF16BMP
+  local Char = UnicodeEscape + EscapeSequence + PlainChar
+  local String = P"\"" * g.Cs (Char ^ 0) * (P"\"" + Err "unterminated string")
+  local Integer = P"-"^(-1) * (P"0" + (R"19" * R"09"^0))
+  local Fractal = P"." * R"09"^0
+  local Exponent = (S"eE") * (S"+-")^(-1) * R"09"^1
+  local Number = (Integer * Fractal^(-1) * Exponent^(-1))/str2num
+  local Constant = P"true" * g.Cc (true) + P"false" * g.Cc (false) + P"null" * g.Carg (1)
+  local SimpleValue = Number + String + Constant
+  local ArrayContent, ObjectContent
+
+  -- The functions parsearray and parseobject parse only a single value/pair
+  -- at a time and store them directly to avoid hitting the LPeg limits.
+  local function parsearray (str, pos, nullval, state)
+    local obj, cont
+    local npos
+    local t, nt = {}, 0
+    repeat
+      obj, cont, npos = pegmatch (ArrayContent, str, pos, nullval, state)
+      if not npos then break end
+      pos = npos
+      nt = nt + 1
+      t[nt] = obj
+    until cont == 'last'
+    return pos, setmetatable (t, state.arraymeta)
+  end
+
+  local function parseobject (str, pos, nullval, state)
+    local obj, key, cont
+    local npos
+    local t = {}
+    repeat
+      key, obj, cont, npos = pegmatch (ObjectContent, str, pos, nullval, state)
+      if not npos then break end
+      pos = npos
+      t[key] = obj
+    until cont == 'last'
+    return pos, setmetatable (t, state.objectmeta)
+  end
+
+  local Array = P"[" * g.Cmt (g.Carg(1) * g.Carg(2), parsearray) * Space * (P"]" + Err "']' expected")
+  local Object = P"{" * g.Cmt (g.Carg(1) * g.Carg(2), parseobject) * Space * (P"}" + Err "'}' expected")
+  local Value = Space * (Array + Object + SimpleValue)
+  local ExpectedValue = Value + Space * Err "value expected"
+  ArrayContent = Value * Space * (P"," * g.Cc'cont' + g.Cc'last') * g.Cp()
+  local Pair = g.Cg (Space * String * Space * (P":" + Err "colon expected") * ExpectedValue)
+  ObjectContent = Pair * Space * (P"," * g.Cc'cont' + g.Cc'last') * g.Cp()
+  local DecodeValue = ExpectedValue * g.Cp ()
+
+  function json.decode (str, pos, nullval, ...)
+    local state = {}
+    state.objectmeta, state.arraymeta = optionalmetatables(...)
+    local obj, retpos = pegmatch (DecodeValue, str, pos, nullval, state)
+    if state.msg then
+      return nil, state.pos, state.msg
+    else
+      return obj, retpos
+    end
+  end
+
+  -- use this function only once:
+  json.use_lpeg = function () return json end
+
+  json.using_lpeg = true
+
+  return json -- so you can get the module using json = require "dkjson".use_lpeg()
+end
+
+if always_try_using_lpeg then
+  pcall (json.use_lpeg)
+end
+
+return json
+
+)LUA";
+const size_t kLibDkjsonLuaLen = sizeof(kLibDkjsonLua) - 1;
+
+const char kLibJsonLua[] = R"LUA(-- /runtime/lib/json.lua —— require("json") 的兼容入口
+--
+-- 设备上全局本来就有原生 json.encode/json.decode（cJSON），
+-- 但很多 Lua 代码习惯 require("json")（cjson 风格）或 require("dkjson")。
+-- 这里把两条路都对上：require("json") / require("cjson") 都拿到 cjson 风格的表，
+-- 真正需要 dkjson 的特性（null、indent、更宽的数值处理）时 require("dkjson")。
+local M = {}
+
+local function native()
+    return rawget(_G, "json")
+end
+
+function M.encode(v)
+    local j = native()
+    if j and j.encode then return j.encode(v) end
+    local ok, dk = pcall(require, "dkjson")
+    if not ok then error("json.encode: 没有可用的编码器", 2) end
+    return dk.encode(v)
+end
+
+function M.decode(s)
+    local j = native()
+    if j and j.decode then return j.decode(s) end
+    local ok, dk = pcall(require, "dkjson")
+    if not ok then error("json.decode: 没有可用的解码器", 2) end
+    local v = dk.decode(s)
+    return v
+end
+
+M.null = require("dkjson").null
+
+return M
+)LUA";
+const size_t kLibJsonLuaLen = sizeof(kLibJsonLua) - 1;
+
+const char kLibLfsLua[] = R"LUA(-- /runtime/lib/lfs.lua —— LuaFileSystem 兼容层（纯 Lua，走 rt.fs）
+--
+-- 不是原版 lfs 的 C 扩展，是把同一套 API 落在设备的 VFS 上：
+--   lfs.attributes(path) -> {mode="file"|"directory", size=, modification=, ...} | nil, err
+--   lfs.dir(path)        -> 迭代器，产出 "."、".." 和目录项名字
+--   lfs.mkdir(path)      -> true | nil, err
+--   lfs.rmdir(path)      -> true | nil, err
+--   lfs.remove(path)     -> 删文件（原版 lfs 没有，这里补上）
+--   lfs.touch(path)      -> 建空文件/更新时间戳
+--   lfs.currentdir()     -> "/"（设备只有一个根）
+--   lfs.chdir/setmode    -> 空操作，返回 true（设备上没意义，但让老代码不炸）
+local M = { _VERSION = "LuaFileSystem 1.8.0 (device shim)", _NAME = "lfs" }
+
+local function fs()
+    return (rt and rt.fs) or {}
+end
+
+local function exists(path)
+    if type(fs().exists) == "function" then
+        local ok, v = pcall(fs().exists, path)
+        return ok and v or false
+    end
+    local ok, st = pcall(fs().stat, path)
+    return ok and st ~= nil
+end
+
+function M.attributes(path, field)
+    if type(path) ~= "string" then return nil, "path must be a string" end
+    local ok, st = pcall(function() return fs().stat(path) end)
+    if not ok or st == nil then return nil, string.format("%s: No such file or directory", path) end
+    local t = {
+        mode = (st.type == "dir") and "directory" or "file",
+        size = tonumber(st.size) or 0,
+        modification = tonumber(st.mtime) or 0,
+        access = tonumber(st.mtime) or 0,
+        change = tonumber(st.mtime) or 0,
+        dev = 0,
+        ino = 0,
+        nlink = 1,
+        uid = 0,
+        gid = 0,
+        permissions = (st.type == "dir") and "rwxr-xr-x" or "rw-r--r--",
+        blocks = 0,
+        blksize = 512,
+    }
+    if field then return t[field] end
+    return t
+end
+
+function M.dir(path)
+    if type(path) ~= "string" then path = "/" end
+    local list, err = nil, nil
+    if type(fs().list) == "function" then
+        local ok, v = pcall(fs().list, path)
+        if ok then list = v else err = tostring(v) end
+    end
+    local names, i = { ".", ".." }, 0
+    if list then
+        for _, e in ipairs(list) do
+            names[#names + 1] = e.name or tostring(e)
+        end
+    end
+    return function()
+        i = i + 1
+        local n = names[i]
+        if n == nil and err then
+            local e = err
+            err = nil
+            return nil, e
+        end
+        return n
+    end
+end
+
+function M.mkdir(path)
+    local ok, r = pcall(fs().mkdir, path)
+    if ok and r then return true end
+    -- 已经存在也算成功，跟 lfs 一致
+    if exists(path) then return true end
+    return nil, string.format("%s: cannot create directory", tostring(path))
+end
+
+function M.rmdir(path)
+    local st = M.attributes(path)
+    if st and st.mode ~= "directory" then
+        return nil, string.format("%s: Not a directory", tostring(path))
+    end
+    local ok, r = pcall(fs().remove, path)
+    if ok and r then return true end
+    return nil, string.format("%s: cannot remove directory", tostring(path))
+end
+
+function M.remove(path)
+    local ok, r = pcall(fs().remove, path)
+    if ok and r then return true end
+    return nil, string.format("%s: cannot remove", tostring(path))
+end
+
+function M.touch(path)
+    local ok = type(fs().write) == "function" and select(1, pcall(fs().write, path, ""))
+    if ok then return true end
+    return nil, string.format("%s: cannot touch", tostring(path))
+end
+
+function M.currentdir() return "/" end
+function M.chdir(_) return true end
+function M.setmode(_) return true end
+function M.symlinkattributes(path, field) return M.attributes(path, field) end
+function M.link(_) return nil, "link: not supported on device" end
+
+return M
+)LUA";
+const size_t kLibLfsLuaLen = sizeof(kLibLfsLua) - 1;
+
+const char kLibStructLua[] = R"LUA(-- /runtime/lib/struct.lua —— struct 兼容层（落在 Lua 5.4 的 string.pack 上）
+--
+-- 原版 struct 是 Roberto 写的纯 Lua 实现，格式串和 string.pack 基本一致
+-- （b/B/h/H/i/I/l/L/f/d/c<n>/x/z/s<n> ...），所以设备上不必再背一份实现，
+-- 直接转给 5.4 的 string.pack/unpack，行为与官方版对齐，还更快。
+--
+--   struct.pack(fmt, ...)          -> packed [, next_offset]
+--   struct.pack(fmt, offset, ...)   -> 从 offset 起覆盖
+--   struct.unpack(fmt, s[, offset]) -> v1, v2, ..., next_offset
+--   struct.size(fmt)                -> 字节数
+local M = { _VERSION = "struct 1.0 (device shim over string.pack)" }
+
+local unpack = table.unpack or unpack
+
+local function is_number(v)
+    return type(v) == "number"
+end
+
+function M.pack(fmt, ...)
+    local args = table.pack(...)
+    local off = 1
+    if args.n > 0 and is_number(args[1]) then
+        off = math.floor(args[1])
+        args = table.pack(select(2, ...))
+    end
+    local n = args.n
+    local data = string.pack(fmt, unpack(args, 1, n))
+    return data, off + #data
+end
+
+function M.unpack(fmt, s, init)
+    local base = init and math.floor(init) or 1
+    local res = table.pack(string.unpack(fmt, s, base))
+    res[res.n + 1] = res[res.n]          -- 最后一个返回值变成新的 offset
+    res.n = res.n + 1
+    return unpack(res, 1, res.n)
+end
+
+function M.size(fmt)
+    local ok, n = pcall(string.packsize, fmt)
+    if ok then return n end
+    -- 含 z / s 这类变长字段时没有固定大小，按官方语义返回 nil
+    return nil
+end
+
+return M
+)LUA";
+const size_t kLibStructLuaLen = sizeof(kLibStructLua) - 1;
+
+const char kLibReLua[] = R"LUA(--
+-- Copyright 2007-2023, Lua.org & PUC-Rio  (see 'lpeg.html' for license)
+-- written by Roberto Ierusalimschy
+--
+
+-- imported functions and modules
+local tonumber, type, print, error = tonumber, type, print, error
+local setmetatable = setmetatable
+local m = require"lpeg"
+
+-- 'm' will be used to parse expressions, and 'mm' will be used to
+-- create expressions; that is, 're' runs on 'm', creating patterns
+-- on 'mm'
+local mm = m
+
+-- patterns' metatable
+local mt = getmetatable(mm.P(0))
+
+
+local version = _VERSION
+
+-- No more global accesses after this point
+_ENV = nil     -- does no harm in Lua 5.1
+
+
+local any = m.P(1)
+
+
+-- Pre-defined names
+local Predef = { nl = m.P"\n" }
+
+
+local mem
+local fmem
+local gmem
+
+
+local function updatelocale ()
+  mm.locale(Predef)
+  Predef.a = Predef.alpha
+  Predef.c = Predef.cntrl
+  Predef.d = Predef.digit
+  Predef.g = Predef.graph
+  Predef.l = Predef.lower
+  Predef.p = Predef.punct
+  Predef.s = Predef.space
+  Predef.u = Predef.upper
+  Predef.w = Predef.alnum
+  Predef.x = Predef.xdigit
+  Predef.A = any - Predef.a
+  Predef.C = any - Predef.c
+  Predef.D = any - Predef.d
+  Predef.G = any - Predef.g
+  Predef.L = any - Predef.l
+  Predef.P = any - Predef.p
+  Predef.S = any - Predef.s
+  Predef.U = any - Predef.u
+  Predef.W = any - Predef.w
+  Predef.X = any - Predef.x
+  mem = {}    -- restart memoization
+  fmem = {}
+  gmem = {}
+  local mt = {__mode = "v"}
+  setmetatable(mem, mt)
+  setmetatable(fmem, mt)
+  setmetatable(gmem, mt)
+end
+
+
+updatelocale()
+
+
+
+local I = m.P(function (s,i) print(i, s:sub(1, i-1)); return i end)
+
+
+local function patt_error (s, i)
+  local msg = (#s < i + 20) and s:sub(i)
+                             or s:sub(i,i+20) .. "..."
+  msg = ("pattern error near '%s'"):format(msg)
+  error(msg, 2)
+end
+
+local function mult (p, n)
+  local np = mm.P(true)
+  while n >= 1 do
+    if n%2 >= 1 then np = np * p end
+    p = p * p
+    n = n/2
+  end
+  return np
+end
+
+local function equalcap (s, i, c)
+  if type(c) ~= "string" then return nil end
+  local e = #c + i
+  if s:sub(i, e - 1) == c then return e else return nil end
+end
+
+
+local S = (Predef.space + "--" * (any - Predef.nl)^0)^0
+
+local name = m.R("AZ", "az", "__") * m.R("AZ", "az", "__", "09")^0
+
+local arrow = S * "<-"
+
+local seq_follow = m.P"/" + ")" + "}" + ":}" + "~}" + "|}" + (name * arrow) + -1
+
+name = m.C(name)
+
+
+-- a defined name only have meaning in a given environment
+local Def = name * m.Carg(1)
+
+
+local function getdef (id, defs)
+  local c = defs and defs[id]
+  if not c then error("undefined name: " .. id) end
+  return c
+end
+
+-- match a name and return a group of its corresponding definition
+-- and 'f' (to be folded in 'Suffix')
+local function defwithfunc (f)
+  return m.Cg(Def / getdef * m.Cc(f))
+end
+
+
+local num = m.C(m.R"09"^1) * S / tonumber
+
+local String = "'" * m.C((any - "'")^0) * "'" +
+               '"' * m.C((any - '"')^0) * '"'
+
+
+local defined = "%" * Def / function (c,Defs)
+  local cat =  Defs and Defs[c] or Predef[c]
+  if not cat then error ("name '" .. c .. "' undefined") end
+  return cat
+end
+
+local Range = m.Cs(any * (m.P"-"/"") * (any - "]")) / mm.R
+
+local item = (defined + Range + m.C(any)) / m.P
+
+local Class =
+    "["
+  * (m.C(m.P"^"^-1))    -- optional complement symbol
+  * (item * ((item % mt.__add) - "]")^0) /
+                          function (c, p) return c == "^" and any - p or p end
+  * "]"
+
+local function adddef (t, k, exp)
+  if t[k] then
+    error("'"..k.."' already defined as a rule")
+  else
+    t[k] = exp
+  end
+  return t
+end
+
+local function firstdef (n, r) return adddef({n}, n, r) end
+
+
+local function NT (n, b)
+  if not b then
+    error("rule '"..n.."' used outside a grammar")
+  else return mm.V(n)
+  end
+end
+
+
+local exp = m.P{ "Exp",
+  Exp = S * ( m.V"Grammar"
+            + m.V"Seq" * ("/" * S * m.V"Seq" % mt.__add)^0 );
+  Seq = (m.Cc(m.P"") * (m.V"Prefix" % mt.__mul)^0)
+        * (#seq_follow + patt_error);
+  Prefix = "&" * S * m.V"Prefix" / mt.__len
+         + "!" * S * m.V"Prefix" / mt.__unm
+         + m.V"Suffix";
+  Suffix = m.V"Primary" * S *
+          ( ( m.P"+" * m.Cc(1, mt.__pow)
+            + m.P"*" * m.Cc(0, mt.__pow)
+            + m.P"?" * m.Cc(-1, mt.__pow)
+            + "^" * ( m.Cg(num * m.Cc(mult))
+                    + m.Cg(m.C(m.S"+-" * m.R"09"^1) * m.Cc(mt.__pow))
+                    )
+            + "->" * S * ( m.Cg((String + num) * m.Cc(mt.__div))
+                         + m.P"{}" * m.Cc(nil, m.Ct)
+                         + defwithfunc(mt.__div)
+                         )
+            + "=>" * S * defwithfunc(mm.Cmt)
+            + ">>" * S * defwithfunc(mt.__mod)
+            + "~>" * S * defwithfunc(mm.Cf)
+            ) % function (a,b,f) return f(a,b) end * S
+          )^0;
+  Primary = "(" * m.V"Exp" * ")"
+            + String / mm.P
+            + Class
+            + defined
+            + "{:" * (name * ":" + m.Cc(nil)) * m.V"Exp" * ":}" /
+                     function (n, p) return mm.Cg(p, n) end
+            + "=" * name / function (n) return mm.Cmt(mm.Cb(n), equalcap) end
+            + m.P"{}" / mm.Cp
+            + "{~" * m.V"Exp" * "~}" / mm.Cs
+            + "{|" * m.V"Exp" * "|}" / mm.Ct
+            + "{" * m.V"Exp" * "}" / mm.C
+            + m.P"." * m.Cc(any)
+            + (name * -arrow + "<" * name * ">") * m.Cb("G") / NT;
+  Definition = name * arrow * m.V"Exp";
+  Grammar = m.Cg(m.Cc(true), "G") *
+            ((m.V"Definition" / firstdef) * (m.V"Definition" % adddef)^0) / mm.P
+}
+
+local pattern = S * m.Cg(m.Cc(false), "G") * exp / mm.P * (-any + patt_error)
+
+
+local function compile (p, defs)
+  if mm.type(p) == "pattern" then return p end   -- already compiled
+  local cp = pattern:match(p, 1, defs)
+  if not cp then error("incorrect pattern", 3) end
+  return cp
+end
+
+local function match (s, p, i)
+  local cp = mem[p]
+  if not cp then
+    cp = compile(p)
+    mem[p] = cp
+  end
+  return cp:match(s, i or 1)
+end
+
+local function find (s, p, i)
+  local cp = fmem[p]
+  if not cp then
+    cp = compile(p) / 0
+    cp = mm.P{ mm.Cp() * cp * mm.Cp() + 1 * mm.V(1) }
+    fmem[p] = cp
+  end
+  local i, e = cp:match(s, i or 1)
+  if i then return i, e - 1
+  else return i
+  end
+end
+
+local function gsub (s, p, rep)
+  local g = gmem[p] or {}   -- ensure gmem[p] is not collected while here
+  gmem[p] = g
+  local cp = g[rep]
+  if not cp then
+    cp = compile(p)
+    cp = mm.Cs((cp / rep + 1)^0)
+    g[rep] = cp
+  end
+  return cp:match(s)
+end
+
+
+-- exported names
+local re = {
+  compile = compile,
+  match = match,
+  find = find,
+  gsub = gsub,
+  updatelocale = updatelocale,
+}
+
+if version == "Lua 5.1" then _G.re = re end
+
+return re
+)LUA";
+const size_t kLibReLuaLen = sizeof(kLibReLua) - 1;
+
+const char kLibSocketLua[] = R"LUA(-- /runtime/lib/socket.lua —— LuaSocket 兼容入口
+--
+-- 设备上没有裸 TCP 绑定（也不需要），所以 socket.* 里"能落到原生能力的部分"全给了：
+--   clone：socket.http / socket.url / socket.ltn12 / socket.mime / socket.dns
+--   socket.gettime / socket.sleep / socket.try / socket.skip
+-- 拿不到的（socket.tcp / socket.connect / socket.bind / socket.select）会明确报错，
+-- 并告诉你替代品：net.http、net.probe、net.dns，或者 fw 里的 mcp 通道。
+local M = {
+    _VERSION = "LuaSocket 3.1 (device port)",
+    _DEBUG = false,
+    BLOCKSIZE = 2048,
+}
+
+M.http = require("socket.http")
+M.url = require("socket.url")
+M.ltn12 = require("socket.ltn12")
+M.mime = require("socket.mime")
+
+local function now_ms()
+    if sys and sys.millis then return sys.millis() end
+    return os.time() * 1000
+end
+
+function M.gettime()
+    return now_ms() / 1000
+end
+
+function M.sleep(sec)
+    if sys and sys.delay then sys.delay(math.floor((tonumber(sec) or 0) * 1000)) end
+end
+
+function M.try(...)
+    local v = select(1, ...)
+    if not v then
+        local err = select(2, ...)
+        error(tostring(err or "socket.try: failure"), 2)
+    end
+    return ...
+end
+
+function M.skip(n, ...)
+    return select((tonumber(n) or 0) + 1, ...)
+end
+
+M.dns = {
+    toip = function(host)
+        if net and net.dns then
+            local ok, ip = pcall(net.dns, host)
+            if ok and ip then return ip end
+        end
+        return nil, "dns.toip: 解析失败"
+    end,
+    gethostname = function() return "xiaozhi-claw" end,
+    tohostname = function(ip) return ip end,
+}
+
+local function unavailable(name)
+    return function()
+        error(string.format("socket.%s: 设备没有裸 TCP/UDP 绑定，请用 net.http / net.probe / net.dns", name), 2)
+    end
+end
+
+M.tcp = unavailable("tcp")
+M.connect = unavailable("connect")
+M.bind = unavailable("bind")
+M.listen = unavailable("listen")
+M.select = unavailable("select")
+M.udp = unavailable("udp")
+
+return M
+)LUA";
+const size_t kLibSocketLuaLen = sizeof(kLibSocketLua) - 1;
+
+const char kLibSocketHttpLua[] = R"LUA(-- /runtime/lib/socket/http.lua —— LuaSocket 的 socket.http 兼容层（落在原生 net.http 上）
+--
+-- 真·LuaSocket 需要裸 TCP + 自己的 HTTP 状态机；设备上没有这东西，
+-- 但固件里已经有 C 层的 esp_http_client（带 https / 自动重定向 / 根证书校验），
+-- 所以这里把同一套调用签名映射过去。行为差异只有两处，都写在这里：
+--   1) 不支持 keep-alive/长连接（每次 request 一个新的连接）；
+--   2) 代理（HTTP_PROXY / proxy 参数）不生效，设备没有代理栈。
+--
+--   local http = require("socket.http")
+--   local body, code, headers = http.request("http://example.com/")
+--   http.request{ url = "...", method = "POST", source = ltn12.source.string(body),
+--                 headers = { ["Content-Type"] = "application/json" }, sink = ltn12.sink.table(t) }
+local url = require("socket.url")
+local ltn12 = require("socket.ltn12")
+
+local M = { _VERSION = "socket.http 3.1 (device port over net.http)", TIMEOUT = 30 }
+
+local function read_source(src)
+    if type(src) == "string" then return src end
+    if type(src) == "table" then return table.concat(src) end
+    if type(src) == "function" then
+        local buf = {}
+        while true do
+            local chunk, err = src()
+            if chunk == nil then
+                if err then return nil, err end
+                break
+            end
+            buf[#buf + 1] = tostring(chunk)
+        end
+        return table.concat(buf)
+    end
+    return nil
+end
+
+-- 两种调用都收：http.request(url[, body]) 与 http.request{...}
+function M.request(u, body)
+    if not net or not net.http then return nil, "net.http 未编译进固件" end
+
+    local t
+    if type(u) == "table" then
+        t = u
+    else
+        t = { url = u }
+        if body ~= nil then t.source = body; t.method = t.method or "POST" end
+    end
+
+    local target = t.url
+    if not target and t.host then
+        target = url.build(t)
+    end
+    if not target then return nil, "socket.http: 缺少 url" end
+
+    local payload
+    if t.source ~= nil then
+        local ok, err = read_source(t.source)
+        if not ok then return nil, err end
+        payload = ok
+    end
+    local method = t.method or (payload and "POST") or "GET"
+
+    local res, err = net.http({
+        url = target,
+        method = string.upper(method),
+        body = payload or "",
+        headers = t.headers,
+        timeout = math.max(1000, math.floor((t.timeout or M.TIMEOUT) * 1000)),
+        insecure = t.insecure,
+    })
+    if not res then return nil, err end
+
+    local code = res.status
+    local headers = t.headers_out or {}
+    if res.tls then headers["x-tls"] = "1" end
+
+    if t.sink then
+        ltn12.pump.all(ltn12.source.string(res.body or ""), t.sink)
+        return 1, code, headers
+    end
+    return res.body or "", code, headers
+end
+
+return M
+)LUA";
+const size_t kLibSocketHttpLuaLen = sizeof(kLibSocketHttpLua) - 1;
+
+const char kLibSocketUrlLua[] = R"LUA(-- /runtime/lib/socket/url.lua —— LuaSocket 的 URL 解析/构造（纯 Lua，无依赖）
+local M = { _VERSION = "socket.url 3.0 (device port)" }
+
+function M.escape(s)
+    return (tostring(s):gsub("([^%w%.%-%_~])", function(c)
+        return string.format("%%%02X", string.byte(c))
+    end))
+end
+
+function M.unescape(s)
+    return (tostring(s):gsub("%%(%x%x)", function(h)
+        return string.char(tonumber(h, 16))
+    end))
+end
+
+function M.parse(u, default)
+    if type(u) ~= "string" then return nil, "url must be a string" end
+    default = default or {}
+    local t = {}
+    local rest = u
+    local scheme, after = rest:match("^([%w%+%-%.]+)://(.*)$")
+    if scheme then
+        t.scheme = scheme:lower()
+        rest = after
+    elseif rest:match("^//") then
+        rest = rest:sub(3)
+    end
+
+    -- authority / path
+    local authority, path = rest:match("^([^/%?#]*)(.*)$")
+    if authority and authority ~= "" then
+        local userinfo, hostport = authority:match("^([^@]*)@(.*)$")
+        if userinfo then
+            t.user, t.password = userinfo:match("^([^:]*):?(.*)$")
+        else
+            hostport = authority
+        end
+        local host, port = hostport:match("^%[([^%]]+)%]:?(%d*)$")   -- IPv6
+        if not host then
+            host, port = hostport:match("^([^:]*):?(%d*)$")
+        end
+        t.host = host
+        if port and port ~= "" then t.port = port end
+    end
+    rest = path or ""
+
+    local frag
+    rest, frag = rest:match("^([^#]*)#?(.*)$")
+    if frag and frag ~= "" then t.fragment = frag end
+    local query
+    rest, query = rest:match("^([^%?]*)%??(.*)$")
+    if query and query ~= "" then t.query = query end
+    if rest ~= "" then t.path = rest end
+
+    for k, v in pairs(default) do
+        if t[k] == nil then t[k] = v end
+    end
+    return t
+end
+
+function M.build(t)
+    local out = {}
+    if t.scheme then out[#out + 1] = t.scheme .. "://" end
+    if t.user then
+        out[#out + 1] = t.user
+        if t.password then out[#out + 1] = ":" .. t.password end
+        out[#out + 1] = "@"
+    end
+    if t.host then
+        if t.host:find(":", 1, true) then out[#out + 1] = "[" .. t.host .. "]" else out[#out + 1] = t.host end
+    end
+    if t.port then out[#out + 1] = ":" .. tostring(t.port) end
+    out[#out + 1] = t.path or "/"
+    if t.query then out[#out + 1] = "?" .. t.query end
+    if t.fragment then out[#out + 1] = "#" .. t.fragment end
+    return table.concat(out)
+end
+
+function M.absolute(base, rel)
+    if tostring(rel):match("^%a[%w%+%-%.]*://") then return rel end
+    local b = M.parse(base)
+    if not b then return rel end
+    if tostring(rel):sub(1, 1) == "/" then
+        b.path, b.query, b.fragment = nil, nil, nil
+        return M.build(b)
+    end
+    local dir = tostring(b.path or "/"):match("^(.*)/") or ""
+    b.path = dir .. "/" .. rel
+    return M.build(b)
+end
+
+function M.parse_path(p)
+    local t = {}
+    for k, v in tostring(p):gmatch("([^&=]+)=?([^&]*)") do
+        t[M.unescape(k)] = M.unescape(v)
+    end
+    return t
+end
+
+return M
+)LUA";
+const size_t kLibSocketUrlLuaLen = sizeof(kLibSocketUrlLua) - 1;
+
+const char kLibSocketLtn12Lua[] = R"LUA(-- /runtime/lib/socket/ltn12.lua —— LTN12 过滤器/泵（纯 Lua，够 http.request 用）
+local M = { _VERSION = "LTN12 1.0.3 (device port)" }
+
+-- ---------- sources ----------
+local source = {}
+M.source = source
+
+function source.string(s)
+    local done = false
+    return function()
+        if done then return nil end
+        done = true
+        return s
+    end
+end
+
+function source.table(t)
+    local i = 0
+    return function()
+        i = i + 1
+        if t[i] == nil then return nil end
+        return t[i]
+    end
+end
+
+function source.empty()
+    return function() return nil end
+end
+
+function source.error(msg)
+    return function() return nil, msg end
+end
+
+-- ---------- sinks ----------
+local sink = {}
+M.sink = sink
+
+function sink.table(t)
+    t = t or {}
+    return function(chunk, err)
+        if chunk then t[#t + 1] = chunk end
+        return 1
+    end, t
+end
+
+function sink.null()
+    return function() return 1 end
+end
+
+function sink.string()
+    local buf = {}
+    local f = function(chunk, err)
+        if chunk then buf[#buf + 1] = chunk end
+        return 1
+    end
+    return f, function() return table.concat(buf) end
+end
+
+function sink.simplify(s)
+    return function(chunk, err)
+        local ok = s(chunk, err)
+        if chunk and ok == nil then return 1 end
+        return ok
+    end
+end
+
+function sink.close(s)
+    return function(chunk, err)
+        if not chunk and err then
+            s(nil, err)
+            return nil, err
+        end
+        return s(chunk, err)
+    end
+end
+
+-- ---------- filters ----------
+local filter = {}
+M.filter = filter
+
+function filter.cycle(low, extra, high)
+    return function(chunk)
+        local ret
+        ret, low = low(chunk, extra)
+        if high then ret = high(ret, extra) end
+        return ret
+    end
+end
+
+function filter.chain(...)
+    local arg = { ... }
+    local n = table.maxn and table.maxn(arg) or #arg
+    return function(chunk)
+        local ret = chunk
+        for i = n, 1, -1 do
+            ret = arg[i](ret)
+        end
+        return ret
+    end
+end
+
+-- ---------- pump ----------
+local pump = {}
+M.pump = pump
+
+function pump.step(src, snk)
+    local chunk, src_err = src()
+    local ret, snk_err = snk(chunk, src_err)
+    if chunk and ret then return 1 end
+    return nil, src_err or snk_err
+end
+
+function pump.all(src, snk, step)
+    step = step or pump.step
+    while true do
+        local ret, err = step(src, snk)
+        if not ret then
+            if err then return nil, err end
+            return 1
+        end
+    end
+end
+
+-- ---------- blt ----------
+function M.blt(settings)
+    local chunk = settings.chunk or 2048
+    local src = settings.source
+    local snk = settings.sink or sink.null()
+    if settings.filter then src = filter.chain(settings.filter)(src) end
+    return pump.all(src, snk)
+end
+
+return M
+)LUA";
+const size_t kLibSocketLtn12LuaLen = sizeof(kLibSocketLtn12Lua) - 1;
+
+const char kLibSocketMimeLua[] = R"LUA(-- /runtime/lib/socket/mime.lua —— base64 / quoted-printable（纯 Lua）
+local M = { _VERSION = "MIME 1.0.3 (device port)" }
+
+local b64chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+function M.b64(s)
+    s = tostring(s or "")
+    local out, i = {}, 1
+    while i <= #s do
+        local a, b, c = s:byte(i, i + 2)
+        local n = (a or 0) * 65536 + (b or 0) * 256 + (c or 0)
+        local c1 = math.floor(n / 262144) % 64
+        local c2 = math.floor(n / 4096) % 64
+        local c3 = math.floor(n / 64) % 64
+        local c4 = n % 64
+        local chunk = b64chars:sub(c1 + 1, c1 + 1) .. b64chars:sub(c2 + 1, c2 + 1)
+        chunk = chunk .. (b and b64chars:sub(c3 + 1, c3 + 1) or "=")
+        chunk = chunk .. (c and b64chars:sub(c4 + 1, c4 + 1) or "=")
+        out[#out + 1] = chunk
+        i = i + 3
+    end
+    return table.concat(out)
+end
+
+local function unmap(ch)
+    if ch == "=" then return -1 end
+    local pos = b64chars:find(ch, 1, true)
+    if not pos then return nil end
+    return pos - 1
+end
+
+function M.unb64(s)
+    s = tostring(s or ""):gsub("[^%w%+/%=]", "")
+    local out, i = {}, 1
+    while i <= #s do
+        local c1, c2, c3, c4 = s:sub(i, i), s:sub(i + 1, i + 1), s:sub(i + 2, i + 2), s:sub(i + 3, i + 3)
+        local n1, n2, n3, n4 = unmap(c1), unmap(c2), unmap(c3), unmap(c4)
+        if not n1 or not n2 then break end
+        n3 = n3 and n3 >= 0 and n3 or 0
+        n4 = n4 and n4 >= 0 and n4 or 0
+        local n = n1 * 262144 + n2 * 4096 + n3 * 64 + n4
+        out[#out + 1] = string.char(math.floor(n / 65536) % 256)
+        if c3 ~= "=" and c3 ~= "" then out[#out + 1] = string.char(math.floor(n / 256) % 256) end
+        if c4 ~= "=" and c4 ~= "" then out[#out + 1] = string.char(n % 256) end
+        i = i + 4
+    end
+    return table.concat(out)
+end
+
+function M.qp(s)
+    s = tostring(s or ""):gsub("=", "=3D"):gsub("([^%w%.%-%_ \t\r\n])", function(c)
+        return string.format("=%02X", string.byte(c))
+    end)
+    return (s:gsub(" \r\n", "\r\n"))
+end
+
+function M.unqp(s)
+    s = tostring(s or ""):gsub("=%s*\r?\n", ""):gsub("=(%x%x)", function(h)
+        return string.char(tonumber(h, 16))
+    end)
+    return s
+end
+
+return M
+)LUA";
+const size_t kLibSocketMimeLuaLen = sizeof(kLibSocketMimeLua) - 1;
+
+const char kLibSslLua[] = R"LUA(-- /runtime/lib/ssl.lua —— luasec 兼容入口
+--
+--   local ssl = require("ssl")
+--   ssl.https.request{ url = "https://..." }
+--   ssl.config / ssl.newcontext: 设备上 TLS 由固件统一管（mbedTLS + 根证书包），
+--   不能给每次连接单独配 context，所以保留名字、明确返回"统一配置"。
+local M = { _VERSION = "luasec 1.3 (device shim)", _COPYRIGHT = "same license as Lua" }
+
+M.https = require("ssl.https")
+M.protocol = "any"
+M.config = { protocol = "any", verify = "peer", options = "all" }
+
+function M.newcontext(_)
+    return M.config, "device: TLS context 由固件统一管理，不能单独配置"
+end
+
+return M
+)LUA";
+const size_t kLibSslLuaLen = sizeof(kLibSslLua) - 1;
+
+const char kLibSslHttpsLua[] = R"LUA(-- /runtime/lib/ssl/https.lua —— luasec 的 ssl.https 兼容层
+--
+-- 真 luasec 绑的是 OpenSSL；设备里是 mbedTLS，且 C 层已经把 https 握手、
+-- 根证书校验、SNI 都做掉了（net.http + esp_crt_bundle），
+-- 所以这里不重复实现 TLS，只把 ssl.https 的调用签名接过去：
+--   local https = require("ssl.https")
+--   local body, code = https.request("https://example.com/")
+--   https.request{ url = "...", method = "GET", verify = "none" }   -- verify="none" ≈ 关校验
+local http = require("socket.http")
+
+local M = { _VERSION = "luasec 1.3 (device shim over net.http)" }
+
+M.TIMEOUT = http.TIMEOUT
+
+function M.request(u, body)
+    local t
+    if type(u) == "table" then
+        t = {}
+        for k, v in pairs(u) do t[k] = v end
+        -- luasec 用 verify/options/protocol；设备上只能选"验"或"不验"
+        if t.verify == "none" then t.insecure = true end
+        t.verify = nil
+        t.options = nil
+        t.protocol = nil
+    else
+        t = u
+    end
+    return http.request(t, body)
+end
+
+return M
+)LUA";
+const size_t kLibSslHttpsLuaLen = sizeof(kLibSslHttpsLua) - 1;
+
 const char kShellSmokeLsh[] = R"LUA(# /runtime/shell/smoke.lsh —— 命令体检脚本
 # 首次开机由 /sys/startup.lua 自动跑一次（结果写 /data/shellcheck.txt）。
 # 手工复跑： sh smoke
@@ -4349,7 +6007,7 @@ action=add。下次开机用 action=tail 取回来。这样跨会话你仍然"�
 【边界】
 - 不要试图读取或修改 /sys/prompt.lua，也不要绕过保护去 exec 它。
 - 不要用上游 OTA 升级（会把固件底座换掉）；升级只走 upgrade 工具。
-- 屏幕适配改动落在 /runtime/display/adapter.lua，不要动固件。
+- 屏幕默认归小智原生 UI（没有额外覆盖层）；要用 Lua 画整屏就写 /runtime/display/panel_<w>x<h>.lua，不要动固件。
 ]]
 )LUA";
 const size_t kSysPromptLuaLen = sizeof(kSysPromptLua) - 1;
@@ -4359,18 +6017,22 @@ const char kSysStartupLua[] = R"LUA(-- /sys/startup.lua —— 系统 STARTUP（
 -- C 只做一件事：把硬件事实写成 /data/sysinfo.txt，然后执行这个文件。
 -- 剩下"开机之后干什么"全在这里用 Lua 内联说清楚：
 --   1) 读 /data/sysinfo.txt，摊成全局 SYS 表，别的 Lua 模块直接查
---   2) 屏幕默认交给小智原生 UI 自己设计，我们只在显式要求时接管：
---      - /data/ui.mode 里写一行 overlay
---      - 或 /sys/panel_<w>x<h>.lua 里声明 M.auto = true
+--   2) 屏幕默认交给小智原生 UI 自己设计，我们一个像素都不多画：
+--      想接管整屏就自己放 /sys/panel_<w>x<h>.lua 并声明 M.auto = true
+--      （或 /data/ui.mode 写一行 overlay）；否则纯原生，没有"额外 UI"层
 --   3) 每开一次机往 /data/boot.log 记一行（谁、什么芯片、多大 flash、什么屏）
 --
 -- 这样一来：屏驱不再编进固件，换屏只是往 /runtime/display 或 /sys 放一个 Lua；
 -- 同一个镜像只要是 ESP32-S3 就能跑，屏和板子的差异全在这儿消化。
-local M = { version = "1.4.0" }
+local M = { version = "1.6.0" }
 
 -- 标准库自检：__libs_ready 由 C 侧（agent_engine.cc kStdlibSetup）填空，
 -- 这里只负责把结果写进开机日志，方便串口一眼看出缺哪个库。
 local function libs_report()
+    -- /runtime 挂上之后才能 find 到纯 Lua 的库，所以每次报之前重探一次
+    if type(rawget(_G, "__libs_probe")) == "function" then
+        pcall(_G.__libs_probe)
+    end
     local ready = rawget(_G, "__libs_ready")
     if type(ready) ~= "table" then return "libs=?" end
     local ok, missing = {}, {}
@@ -4414,8 +6076,10 @@ function M.sysinfo()
     return t
 end
 
--- 屏幕策略：默认 native（不覆盖，让小智自己的 UI 画）
--- 显式 overlay（/data/ui.mode = overlay）或 panel 模块声明 auto 时，才加载接管脚本
+-- 屏幕策略：默认 native（不覆盖，让小智自己的 UI 画，也不叠任何"额外 UI"层）
+-- 只有你自己写了一个屏驱模块（/sys/panel_<w>x<h>.lua 或 /runtime/display/panel_<w>x<h>.lua，
+-- 里面对 canvas 调 ui.begin/fill/text/flush）并且声明 M.auto = true，或 /data/ui.mode 写
+-- overlay，才会加载它。没有就纯原生，一个像素都不多画。
 function M.display()
     local info = M.sysinfo()
     local w, h = tonumber(info.panel_w) or 0, tonumber(info.panel_h) or 0
@@ -4437,17 +6101,7 @@ function M.display()
         end
     end
 
-    if overlay then
-        local ok, adapter = pcall(dofile, "/runtime/display/adapter.lua")
-        if ok and type(adapter) == "table" and type(adapter.apply) == "function" then
-            local ok2, err = pcall(adapter.apply)
-            if ok2 then return "adapter(overlay)" end
-            return "adapter err: " .. tostring(err)
-        end
-        return "overlay: 没有可用显示模块"
-    end
-
-    -- 默认路线：不挂任何布局，原生 UI 独占屏幕
+    -- 默认路线：不挂任何东西，原生 UI 独占屏幕
     return string.format("native(xiaozhi) %dx%d", w, h)
 end
 
@@ -4473,7 +6127,9 @@ end
 -- 首次开机做一次"标准库真调用"体检：写 /data/libcheck.txt，再写 .done 免得每次开机都跑。
 -- 这不是给 agent 看的，是给串口/人看的：哪个库能真跑，一看文件就知道。
 function M.libcheck()
-    if io.open("/data/libcheck.v3.done", "r") then return "libcheck skipped" end
+    -- done 标记带上本脚本版本：固件升级换了一版库，就该重查一次，而不是永远 skip
+    local done_path = "/data/libcheck." .. M.version .. ".done"
+    if io.open(done_path, "r") then return "libcheck skipped" end
     local ok, mod = pcall(dofile, "/runtime/tools/libs.lua")
     if not ok or type(mod) ~= "table" or type(mod.run) ~= "function" then
         return "libcheck unavailable"
@@ -4485,7 +6141,7 @@ function M.libcheck()
         f:write(text, "\n")
         f:close()
     end
-    local done = io.open("/data/libcheck.v3.done", "w")
+    local done = io.open(done_path, "w")
     if done then
         done:write(os.date("%Y-%m-%d %H:%M:%S"), "\n")
         done:close()
@@ -4500,7 +6156,7 @@ function M.libcheck()
     end
     -- 只有全过才写 .done：有失败就下次开机继续报，别让问题安静下去
     if fails == 0 then
-        local done = io.open("/data/libcheck.v3.done", "w")
+        local done = io.open(done_path, "w")
         if done then
             done:write(os.date("%Y-%m-%d %H:%M:%S"), "\n")
             done:close()
