@@ -1354,5 +1354,40 @@ menu "Agent (Lua runtime + shell)"
         风险：插件在启动阶段绘制界面或注册按键时出错，可能造成开机即崩溃的循环，
         需要重新烧录才能恢复。只在开发调试时打开。
 
+
+    config AGENT_RUNTIME_PARTITION_LABEL
+    string "运行时分区标签（/runtime，Lua 世界）"
+    default "runtime"
+    help
+        Lua 世界所在分区：tools / shell / skills / mods / display / cache 全在这里，
+        可整盘替换升级，不需要动 app 分区。
+
+    config AGENT_SYS_PARTITION_LABEL
+    string "系统/升级暂存分区标签（/sys）"
+    default "sys"
+    help
+        升级镜像暂存在 /sys/staging；/sys/boot.lsh 是开机自启命令（需 agent 主动取回）。
+
+    config AGENT_DATA_PARTITION_LABEL
+    string "用户数据分区标签（/data）"
+    default "data"
+
+    config AGENT_CACHE_ENABLE
+    bool "启用 Lua 字节码编译缓存（/runtime/cache）"
+    default y
+
+    config AGENT_CACHE_RESERVE_KB
+    int "runtime 分区保留的空闲空间 (KB)"
+    default 48
+    range 8 512
+
+    config AGENT_PROMPT_PATH
+    string "系统提示词路径（agent 不可读，只由 C 注入）"
+    default "/sys/prompt.lua"
+
+    config AGENT_DISABLE_UPSTREAM_OTA
+    bool "禁用上游 self.upgrade_firmware（v2：官方 OTA 会抹掉 C 底座）"
+    default y
+
 endmenu
 

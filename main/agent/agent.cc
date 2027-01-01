@@ -2,7 +2,9 @@
 
 #include <esp_log.h>
 
+#include "agent_cache.h"
 #include "agent_fs.h"
+#include "agent_runtime.h"
 #include "agent_scripts.h"
 
 static const char* TAG = "Agent";
@@ -20,9 +22,16 @@ void Agent::Initialize() {
     if (ready_) {
         return;
     }
-    ESP_LOGI(TAG, "booting agent runtime");
+    ESP_LOGI(TAG, "booting agent runtime v2");
 
+    // v1 工作区 /agent：技能、插件、公共库仍在这里
     AgentFs::GetInstance().Mount();
+
+    // v2 运行时分分区：/runtime（Lua 世界） /sys（升级暂存） /data
+    agent::Runtime::Get().Mount();
+    agent::Runtime::Get().SeedIfNeeded();
+    agent::cache::Configure(CONFIG_AGENT_CACHE_ENABLE,
+                            (size_t)CONFIG_AGENT_CACHE_RESERVE_KB * 1024);
 
     if (!LuaEngine::GetInstance().Start()) {
         ESP_LOGE(TAG, "lua engine failed to start, agent disabled");
@@ -41,6 +50,15 @@ void Agent::Initialize() {
         return;
     }
 
+    // v2 调度器：接管 agent_shell（tools 优先，未命中回落到旧命令集）
+    auto rt = LuaEngine::GetInstance().Exec("sys.exec(\x27/runtime/shell.lua\x27)",
+                                            "=boot_runtime", 15000);
+    if (!rt.ok) {
+        ESP_LOGW(TAG, "runtime shell load failed: %s", rt.error.c_str());
+    } else {
+        ESP_LOGI(TAG, "runtime shell online: %s", rt.output.c_str());
+    }
+
     // mod 的画面由 Lua 任务自己按 5Hz 驱动，不额外开 timer
     LuaEngine::GetInstance().SetTick("agent_mod_tick", 200);
 
@@ -51,7 +69,11 @@ void Agent::Initialize() {
 
     RegisterMcpTools();
     ready_ = true;
-    ESP_LOGI(TAG, "agent ready");
+
+    // 起完了才取消回滚：新固件在此之前死掉，bootloader 会自动回到旧分区
+    agent::Runtime::Get().MarkAppValid();
+    ESP_LOGI(TAG, "agent ready (runtime=%s)",
+             agent::Runtime::Get().Mounted(AGENT_DIR_RUNTIME) ? "spiffs" : "none");
 }
 
 void Agent::EnsureScripts() {

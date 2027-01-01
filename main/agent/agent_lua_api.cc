@@ -40,6 +40,11 @@
 #include "mcp_server.h"
 #include "sdkconfig.h"
 
+namespace agent {
+// agent_v2_bindings.cc：v2 系统调用组（sys.exec/rt.*/net.download 与 rt.fs）
+int OpenV2(lua_State* L);
+}  // namespace agent
+
 static const char* TAG = "AgentApi";
 
 namespace {
@@ -1008,4 +1013,7 @@ void LuaEngine::InstallBindings() {
     lua_getglobal(L, "agent_exec");
     lua_setfield(L, -2, "exec");
     lua_setglobal(L, "agent");
+
+    // v2 系统调用组：sys.exec/eval/tools/which/millis、rt.fs/rt.prompt/rt.boot_pending、net.download
+    agent::OpenV2(L);
 }

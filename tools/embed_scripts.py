@@ -25,6 +25,16 @@ MAPPING = {
     "mcp_remote.lua": "kMcpRemoteLua",
     "skills/sysmon.skill.lua": "kSkillSysmonLua",
     "mods/console.mod.lua": "kModConsoleLua",
+    # ---- v2 运行时：播种进 /runtime 分区 ----
+    "runtime/shell.lua": "kRuntimeShellLua",
+    "runtime/display/adapter.lua": "kDisplayAdapterLua",
+    "runtime/tools/ping.lua": "kToolPingLua",
+    "runtime/tools/ls.lua": "kToolLsLua",
+    "runtime/tools/cat.lua": "kToolCatLua",
+    "runtime/tools/upgrade.lua": "kToolUpgradeLua",
+    "runtime/tools/disp.lua": "kToolDispLua",
+    "runtime/tools/mem.lua": "kToolMemLua",
+    "sys/prompt.lua": "kSysPromptLua",
 }
 
 HEADER = """// 本文件由 tools/embed_scripts.py 自动生成，请勿手工修改。
@@ -48,7 +58,8 @@ def main() -> int:
             return 1
         if not content.endswith("\n"):
             content += "\n"
-        parts.append(f"const char {symbol}[] = R\"LUA({content})LUA\";\n\n")
+        parts.append(f"const char {symbol}[] = R\"LUA({content})LUA\";\n")
+        parts.append(f"const size_t {symbol}Len = sizeof({symbol}) - 1;\n\n")
 
     OUTPUT.write_text("".join(parts), encoding="utf-8", newline="\n")
     print(f"wrote {OUTPUT} ({OUTPUT.stat().st_size} bytes)")

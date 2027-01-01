@@ -357,6 +357,7 @@ end
 AGENT_CORE = M
 return M
 )LUA";
+const size_t kAgentCoreLuaLen = sizeof(kAgentCoreLua) - 1;
 
 const char kAgentShellLua[] = R"LUA(-- agent_shell.lua —— 设备侧 agent shell（可热更新）
 --
@@ -883,6 +884,7 @@ end
 SHELL = commands
 return { commands = commands }
 )LUA";
+const size_t kAgentShellLuaLen = sizeof(kAgentShellLua) - 1;
 
 const char kMcpRemoteLua[] = R"LUA(-- mcp_remote.lua —— 把远端 MCP 服务端（电脑侧能力）挂成本机工具
 --
@@ -1186,6 +1188,7 @@ end
 
 return M
 )LUA";
+const size_t kMcpRemoteLuaLen = sizeof(kMcpRemoteLua) - 1;
 
 const char kSkillSysmonLua[] = R"LUA(-- sysmon.skill.lua —— 示例技能：读取设备状态并给出简报
 --
@@ -1231,6 +1234,7 @@ return {
     end,
 }
 )LUA";
+const size_t kSkillSysmonLuaLen = sizeof(kSkillSysmonLua) - 1;
 
 const char kModConsoleLua[] = R"LUA(-- console.mod.lua —— 示例插件：用 Lua 重画小智的界面
 --
@@ -1316,4 +1320,868 @@ return {
     end,
 }
 )LUA";
+const size_t kModConsoleLuaLen = sizeof(kModConsoleLua) - 1;
+
+const char kRuntimeShellLua[] = R"LUA(-- /runtime/shell.lua —— v2 调度器
+--
+-- 设计原则：builtin 越少越好，其余全部是 /runtime/tools/<name>.lua。
+--   删掉一个工具文件 = 删掉一条命令；不需要重编译、不需要改这里。
+--
+-- 工具契约：
+--   /runtime/tools/ping.lua  →  return { name="ping", usage="ping <host>[:port]",
+--                                        run=function(rest, ctx) ... end }
+--   ctx.argv  已切好的参数表    ctx.out  输出函数（默认 print → 进 Job 捕获缓冲）
+--   run 返回 string 会输出；返回 number 作为退出码；返回值直接透传给 sys.exec 调用者。
+
+local M = { version = "2.0.0" }
+-- v1 的 agent_shell（命令集）在 v2 里当兜底：v2 只负责 tools 索引与执行
+local legacy_shell = rawget(_G, "agent_shell")
+local TOOLS_DIR = "/runtime/tools"
+local MAX_TOOLS_CACHE = 32
+
+local tool_cache = {}   -- name -> tool table
+local tool_order = {}
+
+local function split_args(s)
+    local t = {}
+    for w in tostring(s or ""):gmatch("%S+") do t[#t + 1] = w end
+    return t
+end
+
+local function tool_path(name)
+    if sys.which then
+        local p = sys.which(name)
+        if p then return p end
+    end
+    return TOOLS_DIR .. "/" .. name .. ".lua"
+end
+
+local function load_tool(name)
+    if tool_cache[name] then return tool_cache[name] end
+    -- 先判存在，避免把"命令不存在"报成 loader 的 ENOENT
+    if sys.which and not sys.which(name) then
+        return nil, "no such tool: " .. name
+    end
+    local path = tool_path(name)
+    local ok, mod = pcall(sys.exec, path)
+    if not ok then return nil, tostring(mod) .. " (" .. path .. ")" end
+    if type(mod) ~= "table" then
+        return nil, "bad tool " .. path .. ": chunk must return a table"
+    end
+    if type(mod.run) ~= "function" then
+        return nil, "bad tool " .. path .. ": missing run()"
+    end
+    mod.path = path
+    mod.name = mod.name or name
+    if #tool_order < MAX_TOOLS_CACHE then tool_order[#tool_order + 1] = name end
+    tool_cache[name] = mod
+    return mod
+end
+
+-- ---------------------------------------------------------------- builtins
+
+local builtin = {}
+
+function builtin.help(rest, ctx)
+    local lines = { "xiaozhi-runtime " .. M.version .. " (builtin / tools)", "" }
+    local names = {}
+    for k in pairs(builtin) do names[#names + 1] = k end
+    table.sort(names)
+    lines[#lines + 1] = "[builtin] " .. table.concat(names, "  ")
+    lines[#lines + 1] = "[builtin] exec <lua-path> [args...]   按完整路径执行 Lua"
+    lines[#lines + 1] = "[builtin] run|view|save <name>        跑/看/存 .lsh 脚本（save -l 列、save -n 新建）"
+    lines[#lines + 1] = "[builtin] boot                        执行 /sys/boot.lsh 并写 boot.done"
+
+    local list = sys.tools and sys.tools() or {}
+    if #list == 0 then
+        lines[#lines + 1] = "(no tools in " .. TOOLS_DIR .. ")"
+    else
+        lines[#lines + 1] = "[tools]   " .. table.concat(list, "  ")
+        for _, n in ipairs(list) do
+            local t = load_tool(n)
+            local usage = (t and t.usage) or "(load failed)"
+            lines[#lines + 1] = "  " .. n .. string.rep(" ", math.max(2, 10 - #n)) .. usage
+        end
+    end
+    ctx.out(table.concat(lines, "\n"))
+    return 0
+end
+
+function builtin.tools(rest, ctx)
+    local list = sys.tools and sys.tools() or {}
+    if #list == 0 then
+        ctx.out("(empty) " .. TOOLS_DIR)
+        return 0
+    end
+    for _, n in ipairs(list) do
+        ctx.out(string.format("%-12s %s", n, tool_path(n)))
+    end
+    return 0
+end
+
+function builtin.exec(rest, ctx)
+    local argv = split_args(rest)
+    if #argv == 0 then
+        ctx.out("usage: exec <absolute.lua> [args...]")
+        return 2
+    end
+    local path = argv[1]
+    -- table.unpack 必须直接放在实参位置才会展开多值
+    local res = sys.exec(path, table.unpack(argv, 2))
+
+    -- 文件本身返回 function 时，把它当入口再调一次（chunk 只返回入口的写法很常见）
+    if type(res) == "function" then
+        local ok2, r2 = pcall(res, table.unpack(argv, 2))
+        if not ok2 then return "exec: " .. tostring(r2) end
+        res = r2
+    end
+
+    -- 文件返回的是规范工具表（有 run）→ 当成命令跑一次，符合"exec xx.lua 就是执行它"的直觉
+    if type(res) == "table" and type(res.run) == "function" then
+        local args = rest:match("^%S+%s*(.*)$") or ""
+        local out = res.run(args, { out = ctx.out, argv = split_args(args), shell = M })
+        if type(out) == "string" then ctx.out(out) end
+        return type(out) == "number" and out or 0
+    end
+    if type(res) == "string" then ctx.out(res) end
+    return 0
+end
+
+-- ---------------------------------------------------------------- 查看 / 运行 / 保存
+-- .lsh 是行式 shell 脚本：空行与 # 开头跳过，其余每行交给调度器本身执行。
+-- 存放 /runtime/shell/（可删除，整盘替换不丢）。
+local SHELL_DIR = "/runtime/shell"
+local MEM_FILE = "/data/mem/notes.jsonl"
+
+local function ensure_dir(p)
+    if rt and rt.fs and rt.fs.mkdir then pcall(rt.fs.mkdir, p) end
+end
+
+local function lsh_path(name)
+    if name:match("^/") then return name end
+    if name:match("%.lsh$") or name:match("%.lua$") then return SHELL_DIR .. "/" .. name end
+    return SHELL_DIR .. "/" .. name .. ".lsh"
+end
+
+local function list_lsh()
+    local out = {}
+    if not (rt and rt.fs) then return out end
+    local ok, items = pcall(rt.fs.list, SHELL_DIR)
+    if not ok or type(items) ~= "table" then return out end
+    for _, it in ipairs(items) do
+        local name = (type(it) == "table") and it.name or it
+        if type(name) == "string" and name:match("%.lsh$") then out[#out + 1] = name end
+    end
+    table.sort(out)
+    return out
+end
+
+-- 逐行执行 .lsh，返回 nil/错误串；out 用来回显每行
+local function run_lsh_text(path, text, out)
+    local n, failed = 0, nil
+    for line in (text .. "\n"):gmatch("(.-)\n") do
+        local s = line:gsub("\r", ""):match("^%s*(.-)%s*$")
+        if s ~= "" and s:sub(1, 1) ~= "#" then
+            n = n + 1
+            if out then out(string.format("[%d] %s", n, s)) end
+            local rc = M.run(s, out)
+            if rc ~= 0 then
+                failed = string.format("%s:%d rc=%d", path, n, rc)
+                break
+            end
+        end
+    end
+    if failed then return nil, failed end
+    return n
+end
+
+-- 解析 run 的目标：先当工具名（/runtime/tools/x.lua），再当 /runtime/shell 里的脚本
+local function resolve_target(name)
+    if name:find("/", 1, true) then return name end
+    if sys.which then
+        local p = sys.which(name)
+        if p then return p end
+    end
+    local base = SHELL_DIR .. "/" .. name
+    if rt and rt.fs and rt.fs.exists then
+        for _, cand in ipairs({ base, base .. ".lsh", base .. ".lua" }) do
+            if rt.fs.exists(cand) then return cand end
+        end
+    end
+    if name:match("%.lua$") or name:match("%.lsh$") then return base end
+    return base .. ".lsh"
+end
+
+function builtin.run(rest, ctx)
+    local target = ctx.argv[1]
+    if not target then return "usage: run <name|path> [args...]    .lsh 逐行跑，.lua 交给 sys.exec" end
+    local path = resolve_target(target)
+
+    if path:match("%.lua$") then
+        local ok, res = pcall(sys.exec, path, table.unpack(ctx.argv, 2))
+        if not ok then return "run: " .. tostring(res) end
+        if type(res) == "string" then ctx.out(res) end
+        return 0
+    end
+
+    local ok, text = pcall(rt.fs.read, path)
+    if not ok then return "run: " .. tostring(text) end
+    local n, err = run_lsh_text(path, text, ctx.out)
+    if not n then return "run: " .. err end
+    ctx.out(string.format("(done, %d lines)", n))
+    return 0
+end
+
+function builtin.view(rest, ctx)
+    local name = ctx.argv[1]
+    if not name then return "usage: view <name|path>    看工具或 .lsh 的源码（带行号）" end
+
+    local path
+    if name:match("^/") then
+        path = name
+    else
+        path = (sys.which and sys.which(name)) or lsh_path(name)
+    end
+    if path:find("/sys/prompt", 1, true) then
+        return "view: /sys/prompt.lua 受保护——agent 只能通过 self.sys.prompt 取渲染后的提示词"
+    end
+
+    local ok, text = pcall(rt.fs.read, path)
+    if not ok then return "view: " .. tostring(text) end
+    local buf, i = {}, 0
+    for line in (tostring(text) .. "\n"):gmatch("(.-)\n") do
+        i = i + 1
+        buf[#buf + 1] = string.format("%4d  %s", i, line)
+    end
+    ctx.out(string.format("%s (%d lines)", path, i))
+    return table.concat(buf, "\n")
+end
+
+function builtin.save(rest, ctx)
+    ensure_dir(SHELL_DIR)
+    local first = ctx.argv[1]
+    if not first or first == "-l" then
+        local l = list_lsh()
+        if #l == 0 then return "(no .lsh in " .. SHELL_DIR .. ")" end
+        local buf = {}
+        for _, n in ipairs(l) do buf[#buf + 1] = "  " .. n end
+        return table.concat(buf, "\n")
+    end
+
+    if first == "-n" then
+        local name = ctx.argv[2]
+        if not name then return "usage: save -n <name>    新建/清空脚本" end
+        local path = lsh_path(name)
+        rt.fs.write(path, "# /runtime/shell/" .. name .. "\n")
+        return "created " .. path
+    end
+
+    -- save <name> <command...>   追加一行
+    local name = first
+    local body = rest:match("^%S+%s*(.*)$") or ""
+    if body == "" then return "usage: save <name> <command...> | save -n <name> | save -l" end
+    local path = lsh_path(name)
+    if not (rt.fs.exists and rt.fs.exists(path)) then
+        rt.fs.write(path, "# /runtime/shell/" .. name .. "\n")
+    end
+    rt.fs.append(path, body .. "\n")
+    return "appended to " .. path .. " : " .. body
+end
+
+function builtin.boot(rest, ctx)
+    local text, err = M.boot_script(ctx.out)
+    if not text then return "boot: " .. tostring(err) end
+    return text
+end
+
+-- ---------------------------------------------------------------- 开机自启脚本
+-- /sys/boot.lsh：设备上没有推送通道，所以开机命令只标记 pending，
+-- 必须由 agent 主动调一次（MCP self.sys.boot）才执行并回写结果。
+function M.boot_script(out)
+    out = out or print
+    if not (rt and rt.fs) then return nil, "rt.fs 缺失" end
+    local pending = rt.boot_pending and rt.boot_pending()
+    local has = rt.fs.exists and rt.fs.exists("/sys/boot.lsh")
+    if not has then return "(no /sys/boot.lsh)" end
+    if not pending then return "(boot script already acked: /sys/boot.done)" end
+
+    local ok, text = pcall(rt.fs.read, "/sys/boot.lsh")
+    if not ok then return nil, tostring(text) end
+
+    out("== boot.lsh ==")
+    local n, err = run_lsh_text("/sys/boot.lsh", text, out)
+    local stamp = string.format("%d", (sys.millis and sys.millis() or 0))
+    if n then
+        pcall(rt.fs.write, "/sys/boot.done", "ok " .. stamp .. " lines=" .. n .. "\n")
+        out(string.format("(boot done, %d lines)", n))
+        return table.concat({ "(boot.lsh executed, " .. n .. " lines)", "" }, "\n")
+    end
+    pcall(rt.fs.write, "/sys/boot.done", "fail " .. stamp .. " " .. tostring(err) .. "\n")
+    out("(boot failed: " .. tostring(err) .. ")")
+    return nil, err
+end
+
+-- ---------------------------------------------------------------- 本地环回记忆
+-- agent 把工具结果/结论写进来，下次开机能 tail 回来，当"跨会话记忆"用。
+local function mem_append(text)
+    ensure_dir("/data/mem")
+    local stamp = os.time and os.date("%Y-%m-%dT%H:%M:%S") or "?"
+    local line = stamp .. "\t" .. tostring(text):gsub("[\r\n]+", " ") .. "\n"
+    if rt.fs.append then
+        local ok, err = pcall(rt.fs.append, MEM_FILE, line)
+        if not ok then return nil, tostring(err) end
+    end
+    return true
+end
+
+local function mem_tail(n)
+    local ok, text = pcall(rt.fs.read, MEM_FILE)
+    if not ok then return {} end
+    local all = {}
+    for line in (tostring(text) .. "\n"):gmatch("(.-)\n") do
+        if line ~= "" then all[#all + 1] = line end
+    end
+    local out = {}
+    local from = math.max(1, #all - (n or 10) + 1)
+    for i = from, #all do out[#out + 1] = all[i] end
+    return out
+end
+
+-- 给 MCP 用的全局桥
+function __agent_mem_note(text)
+    local ok, err = mem_append(text)
+    if not ok then return "mem add failed: " .. tostring(err) end
+    return "noted (" .. #mem_tail(1000000) .. " 条已记)"
+end
+
+function __agent_mem_tail(n)
+    local lines = mem_tail(tonumber(n) or 10)
+    if #lines == 0 then return "(empty memory)" end
+    return table.concat(lines, "\n")
+end
+
+function __agent_mem_clear()
+    if rt.fs.write then pcall(rt.fs.write, MEM_FILE, "") end
+    return "memory cleared"
+end
+
+function agent_sys_boot()
+    local text = M.boot_script(print)
+    return text or "(boot pending)"
+end
+-- ---------------------------------------------------------------- dispatch
+
+-- 统一的返回值语义：string → out；number → 当退出码；其它 → 忽略
+local function emit(res, out)
+    if type(res) == "string" then
+        if res ~= "" then out(res) end
+        return 0
+    end
+    if type(res) == "number" then return res end
+    return 0
+end
+
+function M.run(line, out)
+    out = out or print
+    line = tostring(line or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if line == "" then return 0 end
+
+    local name, rest = line:match("^(%S+)%s*(.*)$")
+    local ctx = { out = out, argv = split_args(rest) }
+
+    if builtin[name] then
+        local ok, res = pcall(builtin[name], rest, ctx)
+        if not ok then
+            out("error: " .. tostring(res))
+            return 1
+        end
+        return emit(res, out)   -- 注意：以前这里直接 return，builtin 返回的字符串会被吃掉
+    end
+
+    local on_disk = (sys.which and sys.which(name)) or nil
+    local tool, err = load_tool(name)
+    if not tool then
+        -- 文件在、但内容坏了：明确报错，不要假装成 legacy 命令跑掉
+        if not on_disk and type(legacy_shell) == "function" then
+            -- 没有对应工具：交给 v1 命令集兜底（skill/mod/net/mcp 等仍在那边）
+            local ok, res = pcall(legacy_shell, line)
+            if not ok then
+                out("error: " .. tostring(res))
+                return 1
+            end
+            if type(res) == "string" and res ~= "" then
+                out(res)
+                return 0
+            end
+        end
+        out("error: " .. tostring(err))
+        return on_disk and 1 or 127
+    end
+
+    local ok, res = pcall(tool.run, rest, ctx)
+    if not ok then
+        out("error: " .. tostring(res))
+        return 1
+    end
+    return emit(res, out)
+end
+
+-- 给 MCP / agent.kernel.exec 用的批量接口：跑多行，返回聚合文本
+function M.capture(cmdline)
+    local buf = {}
+    local rc = M.run(cmdline, function(s) buf[#buf + 1] = tostring(s) end)
+    return table.concat(buf, "\n"), rc
+end
+
+function M.reload()
+    tool_cache = {}
+    tool_order = {}
+    return true
+end
+
+local function entry(cmdline)
+    return (M.capture(cmdline))
+end
+
+_G.agent_shell_entry = entry
+_G.agent_shell_api = M
+-- v1 的 Agent::Shell() 与 MCP self.agent.shell 是"全局函数 + 命令行字符串"，保持这个约定
+_G.agent_shell = entry
+return M
+)LUA";
+const size_t kRuntimeShellLuaLen = sizeof(kRuntimeShellLua) - 1;
+
+const char kDisplayAdapterLua[] = R"LUA(-- /runtime/display/adapter.lua —— 屏幕适配（换屏只改这里，不重编译）
+--
+-- C 层只给事实：disp.panel() → { w, h, depth, color, rot, touch, name }
+-- 这里给布局：字体、状态栏、表情位、文字区、三键样式、刷新上限。
+-- 未知尺寸时用 fallback，保证换屏后至少能显示，不至于白屏。
+local M = { version = "1.0.0" }
+
+local layouts = {
+    ["320x240"] = {
+        font = "montserrat_14", status_h = 20, fps = 20,
+        emote = { x = 110, y = 40, size = 100 },
+        text = { x = 8, y = 150, w = 304, h = 80, lines = 4 },
+        buttons = {
+            inc = { x = 8, y = 210, w = 96, h = 28, label = "<" },
+            confirm = { x = 112, y = 210, w = 96, h = 28, label = "OK" },
+            dec = { x = 216, y = 210, w = 96, h = 28, label = ">" },
+        },
+    },
+    ["240x240"] = {
+        font = "montserrat_14", status_h = 18, fps = 20,
+        emote = { x = 70, y = 30, size = 100 },
+        text = { x = 6, y = 140, w = 228, h = 60, lines = 3 },
+        buttons = {
+            inc = { x = 6, y = 206, w = 72, h = 26, label = "<" },
+            confirm = { x = 84, y = 206, w = 72, h = 26, label = "OK" },
+            dec = { x = 162, y = 206, w = 72, h = 26, label = ">" },
+        },
+    },
+    ["128x64"] = {
+        font = "montserrat_10", status_h = 12, fps = 10,
+        emote = { x = 44, y = 8, size = 40 },
+        text = { x = 2, y = 26, w = 124, h = 30, lines = 2 },
+        buttons = {
+            inc = { x = 0, y = 52, w = 40, h = 12, label = "<" },
+            confirm = { x = 44, y = 52, w = 40, h = 12, label = "OK" },
+            dec = { x = 88, y = 52, w = 40, h = 12, label = ">" },
+        },
+    },
+}
+
+local function fallback(w, h)
+    local top = math.floor(h * 0.18)
+    local bh = math.max(20, math.floor(h * 0.12))
+    local bw = math.floor((w - 16) / 3)
+    return {
+        font = (w >= 300) and "montserrat_14" or "montserrat_10",
+        status_h = math.max(12, top),
+        fps = (w * h > 60000) and 20 or 10,
+        emote = { x = math.floor((w - math.min(w, h) * 0.4) / 2), y = top + 4,
+                  size = math.floor(math.min(w, h) * 0.4) },
+        text = { x = 4, y = math.floor(h * 0.62), w = w - 8,
+                 h = math.floor(h * 0.26), lines = (h > 200) and 4 or 2 },
+        buttons = {
+            inc = { x = 8, y = h - bh - 4, w = bw, h = bh, label = "<" },
+            confirm = { x = 8 + bw + 4, y = h - bh - 4, w = bw, h = bh, label = "OK" },
+            dec = { x = 8 + (bw + 4) * 2, y = h - bh - 4, w = bw, h = bh, label = ">" },
+        },
+    }
+end
+
+-- 按面板事实挑布局
+function M.for_panel(panel)
+    if type(panel) ~= "table" then panel = { w = 320, h = 240 } end
+    local key = tostring(panel.w) .. "x" .. tostring(panel.h)
+    local l = layouts[key]
+    if l then
+        l.panel = panel
+        l.key = key
+        return l
+    end
+    local f = fallback(panel.w or 320, panel.h or 240)
+    f.panel = panel
+    f.key = key .. "(fallback)"
+    return f
+end
+
+-- 当前生效布局：读面板 → 选 → 挂到 UI
+function M.apply()
+    if not disp or not disp.panel then return nil, "disp.panel 未编译进固件" end
+    local panel = disp.panel()
+    local layout = M.for_panel(panel)
+    if ui and ui.mount then
+        local ok, err = pcall(ui.mount, layout)
+        if not ok then return nil, tostring(err) end
+    end
+    return layout
+end
+
+return M
+)LUA";
+const size_t kDisplayAdapterLuaLen = sizeof(kDisplayAdapterLua) - 1;
+
+const char kToolPingLua[] = R"LUA(-- /runtime/tools/ping.lua
+-- 连通性探测。设备上没有原始 ICMP socket 绑定，所以走 TCP/HTTP 层 RTT，
+-- usage 里写清楚，避免以后当成真 ping 用。
+local M = { name = "ping", usage = "ping <host>[:port] [count]   (TCP/HTTP RTT)" }
+
+local function now_ms()
+    if sys.millis then return sys.millis() end
+    return math.floor(os.clock() * 1000)
+end
+
+function M.run(rest, ctx)
+    local target = ctx.argv[1]
+    if not target then return "usage: " .. M.usage end
+    local count = tonumber(ctx.argv[2]) or 3
+    if count > 20 then count = 20 end
+
+    local url = target
+    if not url:match("^https?://") then url = "http://" .. url .. "/" end
+
+    local lines = { "PING " .. url .. " (tcp/http rtt) x" .. count }
+    local ok_n, sum, min, max = 0, 0, nil, nil
+
+    for i = 1, count do
+        local t0 = now_ms()
+        local ok, res = pcall(net.http, "HEAD", url, nil, nil, 4000)
+        local dt = now_ms() - t0
+        if ok and res then
+            ok_n = ok_n + 1
+            sum = sum + dt
+            min = (min == nil or dt < min) and dt or min
+            max = (max == nil or dt > max) and dt or max
+            local status = type(res) == "table" and res.status or "?"
+            lines[#lines + 1] = string.format("  seq=%d time=%dms status=%s", i, dt, tostring(status))
+        else
+            lines[#lines + 1] = string.format("  seq=%d timeout/error: %s", i, tostring(res))
+        end
+    end
+
+    if ok_n > 0 then
+        lines[#lines + 1] = string.format("--- %d/%d ok, rtt min/avg/max = %d/%d/%d ms",
+            ok_n, count, min, math.floor(sum / ok_n), max)
+        return table.concat(lines, "\n")
+    end
+    lines[#lines + 1] = "--- 0/" .. count .. " ok (host unreachable from device)"
+    return table.concat(lines, "\n")
+end
+
+return M
+)LUA";
+const size_t kToolPingLuaLen = sizeof(kToolPingLua) - 1;
+
+const char kToolLsLua[] = R"LUA(-- /runtime/tools/ls.lua
+local M = { name = "ls", usage = "ls [path]   默认 /runtime" }
+
+function M.run(rest, ctx)
+    local path = ctx.argv[1] or "/runtime"
+    local ok, list = pcall(rt.fs.list, path)
+    if not ok then return "ls: " .. tostring(list) end
+    if type(list) ~= "table" then return "ls: " .. path .. ": " .. tostring(list) end
+
+    local out = {}
+    for _, it in ipairs(list) do
+        if type(it) == "string" then
+            out[#out + 1] = it
+        else
+            local kind = it.type or (it.dir and "dir" or "file")
+            out[#out + 1] = string.format("%-5s %8s  %s", tostring(kind),
+                it.size and tostring(it.size) or "-", tostring(it.name or "?"))
+        end
+    end
+    if #out == 0 then return "(empty) " .. path end
+    return table.concat(out, "\n")
+end
+
+return M
+)LUA";
+const size_t kToolLsLuaLen = sizeof(kToolLsLua) - 1;
+
+const char kToolCatLua[] = R"LUA(-- /runtime/tools/cat.lua
+local M = { name = "cat", usage = "cat [-n] <path>" }
+
+function M.run(rest, ctx)
+    local numbered = false
+    local path
+    for _, a in ipairs(ctx.argv) do
+        if a == "-n" then numbered = true
+        elseif not path then path = a end
+    end
+    if not path then return "usage: " .. M.usage end
+
+    local ok, text = pcall(rt.fs.read, path)
+    if not ok then return "cat: " .. tostring(text) end
+    if type(text) ~= "string" then return "cat: " .. path .. ": not a file" end
+    if not numbered then return text end
+
+    local out = {}
+    local i = 0
+    for line in (text .. "\n"):gmatch("(.-)\n") do
+        i = i + 1
+        out[#out + 1] = string.format("%4d  %s", i, line)
+    end
+    return table.concat(out, "\n")
+end
+
+return M
+)LUA";
+const size_t kToolCatLuaLen = sizeof(kToolCatLua) - 1;
+
+const char kToolUpgradeLua[] = R"LUA(-- /runtime/tools/upgrade.lua —— 自定义升级（v2 里唯一能救命的流程）
+--
+--   upgrade status                 看暂存区/当前固件/待应用标记
+--   upgrade fetch <url>            下载到 /sys/staging/app.bin（流式写入，不占 RAM）
+--   upgrade apply                  写 ota_1 + 切 boot + 重启
+--   upgrade apply --keep           写 ota_1 + 切 boot，但不重启
+--   upgrade abort                  删暂存镜像
+--   upgrade rollback               标记当前固件无效并回滚重启
+--
+-- 注：官方 OTA（self.upgrade_firmware）在 v2 里被 Kconfig 关掉，推官方固件会抹掉整个 app 分区。
+local M = { name = "upgrade", usage = "upgrade status|fetch <url>|apply [--keep]|abort|rollback" }
+
+local STAGING = "/sys/staging"
+local IMAGE = STAGING .. "/app.bin"
+
+local function human(n)
+    if not n then return "?" end
+    if n > 1024 * 1024 then return string.format("%.2f MB", n / 1048576) end
+    if n > 1024 then return string.format("%.1f KB", n / 1024) end
+    return tostring(n) .. " B"
+end
+
+local function image_size()
+    local ok, st = pcall(rt.fs.stat, IMAGE)
+    if ok and type(st) == "table" then return st.size end
+    return nil
+end
+
+local function do_fetch(url, ctx)
+    ctx.out("fetch " .. url .. " -> " .. IMAGE)
+    if not net.download then
+        return "error: net.download 未编译进固件（v2 需要流式下载绑定，不能整包进 RAM）"
+    end
+    local t0 = sys.millis and sys.millis() or 0
+    local ok, res, err = pcall(net.download, url, IMAGE, 60000)
+    if not ok then return "fetch failed: " .. tostring(res) end
+    if not res then return "fetch failed: " .. tostring(err) end
+
+    local size = type(res) == "table" and res.size or image_size()
+    local dt = (sys.millis and sys.millis() or 0) - t0
+    local speed = (dt > 0 and size) and string.format("%.1f KB/s", size / dt) or "?"
+    ctx.out(string.format("ok: %s (%s)", human(size), speed))
+    ctx.out("now run: upgrade apply")
+    return 0
+end
+
+function M.run(rest, ctx)
+    local sub = ctx.argv[1] or "status"
+    local arg = ctx.argv[2]
+
+    if sub == "status" then
+        local pending = rt.pending and rt.pending() or false
+        local size = image_size()
+        ctx.out("staging : " .. (size and human(size) or "empty"))
+        ctx.out("pending : " .. tostring(pending))
+        ctx.out("firmware: " .. (rt.info and rt.info() or "?"))
+        return 0
+    end
+
+    if sub == "fetch" then
+        if not arg then return "usage: upgrade fetch <url>" end
+        return do_fetch(arg, ctx)
+    end
+
+    if sub == "apply" then
+        if not image_size() then return "error: 没有暂存镜像，先 upgrade fetch <url>" end
+        local keep = false
+        for _, a in ipairs(ctx.argv) do if a == "--keep" then keep = true end end
+        ctx.out("applying " .. IMAGE .. " ...")
+        local n, err = rt.ota_apply(IMAGE, not keep)
+        if not n then return "apply failed: " .. tostring(err) end
+        ctx.out(string.format("written %s, boot partition switched", human(n)))
+        if not keep and sys.reboot then sys.reboot() end
+        if not keep then ctx.out("(reboot requested)") end
+        return 0
+    end
+
+    if sub == "abort" then
+        if rt.fs.remove then pcall(rt.fs.remove, IMAGE) end
+        ctx.out("staging cleared")
+        return 0
+    end
+
+    if sub == "rollback" then
+        if not rt.rollback then return "error: rt.rollback 缺失（需 esp_ota_mark_app_invalid_rollback_and_reboot 绑定）" end
+        rt.rollback()
+        return 0
+    end
+
+    return "usage: " .. M.usage
+end
+
+return M
+)LUA";
+const size_t kToolUpgradeLuaLen = sizeof(kToolUpgradeLua) - 1;
+
+const char kToolDispLua[] = R"LUA(-- /runtime/tools/disp.lua —— 看/切屏幕适配模块
+local M = { name = "disp", usage = "disp [panel|apply|layouts]" }
+local ADAPTER = "/runtime/display/adapter.lua"
+
+local function load_adapter()
+    local ok, mod = pcall(sys.exec, ADAPTER)
+    if not ok then return nil, tostring(mod) end
+    if type(mod) ~= "table" then return nil, "adapter.lua 必须 return table" end
+    return mod
+end
+
+function M.run(rest, ctx)
+    local sub = ctx.argv[1] or "show"
+
+    if sub == "panel" then
+        if not disp or not disp.panel then return "disp.panel 未编译进固件" end
+        local p = disp.panel()
+        local keys = {}
+        for k in pairs(p) do keys[#keys + 1] = k end
+        table.sort(keys)
+        local out = {}
+        for _, k in ipairs(keys) do out[#out + 1] = string.format("  %-8s %s", k, tostring(p[k])) end
+        return "panel:\n" .. table.concat(out, "\n")
+    end
+
+    local adapter, err = load_adapter()
+    if not adapter then return "disp: " .. tostring(err) end
+
+    if sub == "apply" then
+        local ok, layout = pcall(adapter.apply)
+        if not ok then return "apply failed: " .. tostring(layout) end
+        if not layout then return "apply failed: 没有 disp.panel / ui.mount 绑定" end
+        ctx.out("applied layout " .. tostring(layout.key) .. " (fps " .. tostring(layout.fps) .. ")")
+        return 0
+    end
+
+    if sub == "layouts" then
+        -- adapter 内部表不导出，这里按已知事实试探常见分辨率
+        local out = {}
+        for _, wh in ipairs({ {320, 240}, {240, 240}, {128, 64}, {480, 320} }) do
+            local l = adapter.for_panel({ w = wh[1], h = wh[2] })
+            out[#out + 1] = string.format("%4dx%-4d -> %s  font=%s fps=%s", wh[1], wh[2],
+                tostring(l.key), tostring(l.font), tostring(l.fps))
+        end
+        return table.concat(out, "\n")
+    end
+
+    -- show
+    local p = (disp and disp.panel) and disp.panel() or { w = 320, h = 240, name = "unknown" }
+    local l = adapter.for_panel(p)
+    return string.format("panel %dx%d (%s) -> layout %s, adapter v%s",
+        p.w, p.h, tostring(p.name), tostring(l.key), tostring(adapter.version))
+end
+
+return M
+)LUA";
+const size_t kToolDispLuaLen = sizeof(kToolDispLua) - 1;
+
+const char kToolMemLua[] = R"LUA(-- /runtime/tools/mem.lua —— 本地环回记忆（agent 自己写、自己读）
+local M = { name = "mem", usage = "mem add <text> | tail [n] | clear | path" }
+local FILE = "/data/mem/notes.jsonl"
+
+local function ensure()
+    if rt.fs.mkdir then pcall(rt.fs.mkdir, "/data/mem") end
+end
+
+function M.run(rest, ctx)
+    local sub = ctx.argv[1] or "tail"
+    if sub == "path" then return FILE end
+
+    if sub == "add" then
+        local body = rest:match("^%S+%s*(.*)$") or ""
+        if body == "" then return "usage: mem add <text>" end
+        ensure()
+        local stamp = os.date("%Y-%m-%dT%H:%M:%S")
+        local ok, err = pcall(rt.fs.append, FILE, stamp .. "\t" .. body:gsub("[\r\n]+", " ") .. "\n")
+        if not ok then return "mem: " .. tostring(err) end
+        return "noted"
+    end
+
+    if sub == "clear" then
+        pcall(rt.fs.write, FILE, "")
+        return "memory cleared"
+    end
+
+    local n = tonumber(ctx.argv[2]) or 10
+    local ok, text = pcall(rt.fs.read, FILE)
+    if not ok then return "(empty memory)" end
+    local all = {}
+    for line in (tostring(text) .. "\n"):gmatch("(.-)\n") do
+        if line ~= "" then all[#all + 1] = line end
+    end
+    if #all == 0 then return "(empty memory)" end
+    local from = math.max(1, #all - n + 1)
+    local buf = {}
+    for i = from, #all do buf[#buf + 1] = all[i] end
+    return table.concat(buf, "\n")
+end
+
+return M
+)LUA";
+const size_t kToolMemLuaLen = sizeof(kToolMemLua) - 1;
+
+const char kSysPromptLua[] = R"LUA(-- /sys/prompt.lua —— 设备侧系统提示词
+-- 形式上是合法 Lua（可通过 luac -p），但 C 只取 [[ ]] 之间的文本注入，不执行它。
+-- agent 不能通过 sys.exec / rt.fs 读取本文件，只能拿 self.sys.prompt 的渲染结果。
+-- 改它只能走物理通道 / 串口 / 自建 OTA。
+return [[你是运行在 ESP32 小智硬件上的设备侧 Agent。你的"手"是这台设备本身，不是云端。
+
+【开机第一件事】
+设备没有向外的推送通道，MCP 只能被你主动拉取。所以每次你被唤醒后，必须先调用一次 self.sys.boot：
+- 有 /sys/boot.lsh 时会执行开机自启命令、把结果回写给你，并 ack（生成 /sys/boot.done）；
+- 没有就返回提示，不消耗任何东西。
+不调用它，开机命令的结果永远拿不到——这是本设备的硬约束，不是建议。
+
+【工具与命令】
+- self.agent.shell：跑一行命令，等价于设备里的 shell。常用：help / ls / cat / view / run / save / boot / ping / disp / upgrade / mem。
+- self.agent.exec：直接跑一段 Lua。
+- 优先级：能用工具解决就不要写新代码；改设备行为优先改 /runtime 里的 Lua，而不是要求重新编译。
+
+【文件世界】
+- /runtime 是 Lua 世界：tools（可删，删掉命令就消失）、shell（.lsh 脚本）、skills、mods、display、cache。
+- /sys 是系统区：staging 放升级镜像，boot.lsh 是开机命令，prompt.lua 你读不到。
+- /data 是你的便签本：日志、导出、记忆都放这。
+- 板外存储 /ext 可以放任意文件。
+
+【记忆】
+每次得出重要结论（设备状态、用户偏好、修过的坑），调用一次 self.sys.mem 写进本地环回记忆：
+action=add。下次开机用 action=tail 取回来。这样跨会话你仍然"记得"。
+
+【边界】
+- 不要试图读取或修改 /sys/prompt.lua，也不要绕过保护去 exec 它。
+- 不要用上游 OTA 升级（会把固件底座换掉）；升级只走 upgrade 工具。
+- 屏幕适配改动落在 /runtime/display/adapter.lua，不要动固件。
+]]
+)LUA";
+const size_t kSysPromptLuaLen = sizeof(kSysPromptLua) - 1;
 

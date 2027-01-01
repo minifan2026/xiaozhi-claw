@@ -17,6 +17,8 @@
 #include "agent_ui.h"
 #include "mcp_server.h"
 
+void RegisterV2McpTools();  // agent_v2_bindings.cc
+
 namespace {
 
 constexpr size_t kMaxReply = 6000;  // 回给模型的内容上限，避免撑爆上下文
@@ -33,6 +35,8 @@ std::string Clamp(std::string text) {
 }  // namespace
 
 void Agent::RegisterMcpTools() {
+    RegisterV2McpTools();  // v2: self.sys.boot / self.sys.prompt / self.sys.mem
+
     auto& server = McpServer::GetInstance();
 
     server.AddTool(

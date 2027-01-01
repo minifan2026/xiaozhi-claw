@@ -1,0 +1,13 @@
+# v2 layout for 8MB flash boards (same mount points as 16m_v2.csv)
+# ota_0/ota_1 = 0x1f0000 each (~1.94MB). If the build reports "image too large",
+# shrink assets by 0x80000 and give it to ota, or use a 16MB board.
+# Name,   Type, SubType, Offset,   Size,     Flags
+nvs,      data, nvs,     0x9000,   0x4000,
+otadata,  data, ota,     0xd000,   0x2000,
+phy_init, data, phy,     0xf000,   0x1000,
+ota_0,    app,  ota_0,   0x20000,  0x1f0000,
+ota_1,    app,  ota_1,   0x210000, 0x1f0000,
+assets,   data, spiffs,  0x400000, 0x200000,
+runtime,  data, spiffs,  0x600000, 0x100000,
+sys,      data, spiffs,  0x700000, 0x80000,
+data,     data, spiffs,  0x780000, 0x80000,
