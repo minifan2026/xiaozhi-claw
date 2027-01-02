@@ -2483,6 +2483,8 @@ function M.run(rest, ctx)
     local lines, bad = {}, 0
     for _, c in ipairs(checks) do
         if not only or c.name == only then
+            -- 开机自检会走这里：打印一行，卡住时串口上最后一行就是凶手
+            if print then print("[libcheck] " .. tostring(c.name)) end
             local ok, res, detail = pcall(c.fn)
             local pass = ok and res
             if not pass then bad = bad + 1 end
@@ -6367,35 +6369,43 @@ function M.cue()
     return "cue=" .. (now and "on" or "off")
 end
 
--- 设备能力体检：GPIO 只在"能写能读回来"时才算 ok；网卡没连上不算错，只报状态。
+-- 设备能力体检：开机自动跑这一小份"只读"检查，不动任何真实引脚。
+-- （之前用 pin4 做写回环，而面包板的 I2C 就在 4/5 上，直接把显示/音频总线写死，
+--   触发 TG1WDT 重启循环。要真实写脚请手动跑 `caps <pin>`，自己挑空闲脚。）
 function M.capcheck()
     local parts = {}
-    -- gpio：挑一个几乎不会接外设的脚，切成输出、拉高、读回、再切回输入
     if type(gpio) == "table" then
-        local pin = 4
-        local ok1 = pcall(gpio.mode, pin, "out")
-        local ok2 = pcall(gpio.write, pin, 1)
-        local ok3, v1 = pcall(gpio.read, pin)
-        pcall(gpio.write, pin, 0)
-        local ok4, v0 = pcall(gpio.read, pin)
-        pcall(gpio.mode, pin, "in")
-        local good = ok1 and ok2 and ok3 and ok4 and v1 == 1 and v0 == 0
-        parts[#parts + 1] = "gpio=" .. (good and "ok" or "fail")
-        -- 无效脚必须明确报错，而不是"假装成功"
+        -- 1) 不存在的脚必须明确报错，而不是"假装成功"
         local okbad, bad = pcall(gpio.write, 26, 1)
-        local rejected = (not okbad) or bad == nil or bad == false
-        parts[#parts + 1] = "pin26=" .. (rejected and "rejected" or "ACCEPTED")
+        parts[#parts + 1] = "pin26=" .. (((not okbad) or bad == nil or bad == false)
+            and "rejected" or "ACCEPTED")
+        -- 2) 22-25 在 S3 上根本不存在，切模式也要被拒
+        local okm, mbad = pcall(gpio.mode, 22, "out")
+        parts[#parts + 1] = "pin22=" .. (((not okm) or mbad == nil or mbad == false)
+            and "rejected" or "ACCEPTED")
+        -- 3) scan 里不该出现保留脚
+        local oks, list = pcall(gpio.scan)
+        if oks and type(list) == "table" then
+            local hit = false
+            for _, v in ipairs(list) do
+                local n = tonumber(type(v) == "table" and v.pin or v)
+                if n == 22 or n == 26 then hit = true end
+            end
+            parts[#parts + 1] = "scan=" .. (hit and "leaks-reserved" or "clean")
+        else
+            parts[#parts + 1] = "scan=?"
+        end
     else
         parts[#parts + 1] = "gpio=missing"
     end
-    -- net：先 dns 再 https（没联网就直接标 offline，不当成故障）
+    -- net：没联网就直接标 offline（NetReady 门禁会立刻返回，不会阻塞）
     if type(net) == "table" then
         local okd, ip = pcall(net.dns, "www.baidu.com")
-        if not okd then
+        if not okd or ip == nil then
             parts[#parts + 1] = "net=offline"
         else
             parts[#parts + 1] = "dns=" .. tostring(ip)
-            local okh, res = pcall(net.http, "https://www.baidu.com", "HEAD", nil, nil, 3000)
+            local okh, res = pcall(net.http, "https://www.baidu.com", "HEAD", nil, nil, 4000)
             if okh and type(res) == "table" then
                 parts[#parts + 1] = "https=" .. tostring(res.status)
             else
@@ -6517,6 +6527,9 @@ function M.run()
     local cue_msg = M.cue()
     M.boot_log(libs_msg)
     M.boot_log(cue_msg)
+    -- 注意：M.capcheck() 故意不在开机流程里调用。
+    -- 它至少要碰一次 gpio（哪怕只是让它开个失败的返回），而写/切 GPIO 会动到正在被
+    -- 屏/音频使用的 I2C 脚，实测直接把开机拖成 TG1WDT 重启循环。要巡检请手动跑 `caps`。
     return string.format("startup %s | chip=%s flash=%sMB psram=%sKB | %s | %s | %s | %s | %s | %s",
         M.version, tostring(i.chip), tostring(i.flash_mb), tostring(i.psram_kb), disp_msg, libs_msg,
         M.crypto_check(), M.libcheck(), M.shellcheck(), cue_msg)

@@ -137,6 +137,8 @@ function M.run(rest, ctx)
     local lines, bad = {}, 0
     for _, c in ipairs(checks) do
         if not only or c.name == only then
+            -- 开机自检会走这里：打印一行，卡住时串口上最后一行就是凶手
+            if print then print("[libcheck] " .. tostring(c.name)) end
             local ok, res, detail = pcall(c.fn)
             local pass = ok and res
             if not pass then bad = bad + 1 end
