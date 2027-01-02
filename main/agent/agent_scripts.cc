@@ -3629,15 +3629,22 @@ function C.wget(rest, ctx)
     local url = args[1]
     if not url then return "usage: " .. M.usage("wget") end
     if not url:match("^https?://") then url = "http://" .. url end
-    local res, err = http_get(url)
-    if not res then return "wget: " .. tostring(err) end
-    local body = res.body or ""
     local target = opts.o or opts.O
     if not target then
         local name = basename(url:gsub("%?.*$", ""))
         if name == "" or name == "/" then name = "index.html" end
         target = "/data/" .. name
     end
+    -- 走流式下载：不把整个文件塞进 Lua 字符串，也绕开 net.http 的 64KB 上限
+    if net.download then
+        local ok, res = pcall(net.download, url, target, 30000)
+        if not ok then return "wget: " .. tostring(res) end
+        if type(res) ~= "table" then return "wget: " .. tostring(res) end
+        return string.format("HTTP %s  %s bytes -> %s", tostring(res.status), tostring(res.size), target)
+    end
+    local res, err = http_get(url)
+    if not res then return "wget: " .. tostring(err) end
+    local body = res.body or ""
     local ok, werr = write(target, body)
     if not ok then return "wget: " .. tostring(werr) end
     return string.format("HTTP %s  %s  %d bytes -> %s", tostring(res.status), M.human(#body), #body, target)
@@ -3649,6 +3656,13 @@ function C.curl(rest, ctx)
     if not url then return "usage: " .. M.usage("curl") end
     if not url:match("^https?://") then url = "http://" .. url end
     local method = opts.X or (opts.d and "POST" or "GET")
+    -- -o 落盘：只对 GET 用流式；带方法/带 body 的请求还是走 net.http
+    if opts.o and method == "GET" and net.download then
+        local ok, res = pcall(net.download, url, opts.o, 30000)
+        if not ok then return "curl: " .. tostring(res) end
+        if type(res) ~= "table" then return "curl: " .. tostring(res) end
+        return string.format("HTTP %s  %s bytes -> %s", tostring(res.status), tostring(res.size), opts.o)
+    end
     local ok, res = pcall(net.http, method, url, opts.d, nil, 15000)
     if not ok then return "curl: " .. tostring(res) end
     if type(res) ~= "table" then return "curl: 空响应" end
@@ -3843,6 +3857,229 @@ end
 return M
 )LUA";
 const size_t kLibCoreutilsLuaLen = sizeof(kLibCoreutilsLua) - 1;
+
+const char kLibNodeLua[] = R"LUA(-- /runtime/lib/node.lua —— 设备互联的 Lua 封装
+--
+-- 底层是 C 的 net.discover / net.node_call（UDP 一行文本协议，见 agent/agent_node.h）。
+-- 这里只负责：拼帧、带密钥、把 "OK ..." / "ERR ..." 翻译成值和错误。
+local M = {}
+
+local CONF = "/data/node.conf"
+local DEFAULT_PORT = 8899
+
+-- 密钥来源优先级：/data/node.key > node.conf 里的 key= > 默认 xiaozhi
+function M.key()
+    local ok, data = pcall(fs.read, "/data/node.key")
+    if ok and type(data) == "string" then
+        local k = data:gsub("%s+$", "")
+        if k ~= "" then return k end
+    end
+    local ok2, conf = pcall(fs.read, CONF)
+    if ok2 and type(conf) == "string" then
+        local k = conf:match("key=([^\r\n]+)")
+        if k and k ~= "" then return (k:gsub("%s+$", "")) end
+    end
+    return "xiaozhi"
+end
+
+function M.frame(op, ...)
+    local parts = { "XZ1", M.key(), op }
+    for _, v in ipairs({ ... }) do parts[#parts + 1] = tostring(v) end
+    return table.concat(parts, " ")
+end
+
+-- "1.2.3.4" 或 "1.2.3.4:8899"
+local function split_ip(target)
+    local ip, port = target:match("^([%d%.]+):(%d+)$")
+    if ip then return ip, tonumber(port) end
+    return target, DEFAULT_PORT
+end
+
+function M.call(target, op, ...)
+    local ip, port = split_ip(target)
+    local ok, res = pcall(net.node_call, ip, M.frame(op, ...), port, 1500)
+    if not ok then return nil, tostring(res) end
+    if res == nil then return nil, "timeout（对方没上电 / 不在同一网段 / 没开节点模式）" end
+    if res:sub(1, 3) == "ERR" then return nil, res end
+    return (res:gsub("^OK%s*", ""))
+end
+
+-- 广播发现：返回 { {name=,ip=,port=,chip=}, ... }
+function M.discover(timeout_ms)
+    local ok, list = pcall(net.discover, timeout_ms or 2500)
+    if not ok or type(list) ~= "table" then return {} end
+    return list
+end
+
+-- 把本机切成节点：写 /data/node.conf，下次开机 StartIfEnabled() 会起 UDP 服务
+function M.serve(enable, port, key)
+    local mode = enable and "on" or "off"
+    local lines = { "mode=" .. mode, "port=" .. tostring(port or DEFAULT_PORT) }
+    if key and key ~= "" then lines[#lines + 1] = "key=" .. key end
+    local ok, err = pcall(fs.write, CONF, table.concat(lines, "\n") .. "\n")
+    if not ok then return nil, tostring(err) end
+    return "mode=" .. mode .. "（重启后生效）"
+end
+
+return M
+)LUA";
+const size_t kLibNodeLuaLen = sizeof(kLibNodeLua) - 1;
+
+const char kToolNodeLua[] = R"LUA(-- /runtime/tools/node.lua —— 设备互联命令行
+--   node list                     广播找局域网里的节点（0.5 秒一喊，2.5 秒收）
+--   node serve on [port] [key]    本机切成节点（写 /data/node.conf，重启生效）
+--   node serve off                关掉节点模式
+--   node <ip> info
+--   node <ip> high|low|read|toggle <pin>
+--   node <ip> pulse <pin> [us]
+--   node <ip> mode <pin> out|out_od|in|in_pullup|in_pulldown
+--   node <ip> adc <ch>
+local N = require("node")
+local M = { name = "node", usage = "node list | serve on|off [port] [key] | <ip> info|high|low|read|toggle|pulse|mode|adc ..." }
+
+local function list_nodes()
+    local nodes = N.discover(2500)
+    if #nodes == 0 then
+        return "没有发现节点。检查：1) 对方上电并连上同一个 WiFi 2) 对方 /data/node.conf 里写了 mode=on"
+    end
+    local out = { string.format("发现 %d 个节点：", #nodes) }
+    for i, n in ipairs(nodes) do
+        out[#out + 1] = string.format("  %d) %s  %s:%s  %s", i, tostring(n.name), tostring(n.ip),
+            tostring(n.port), tostring(n.chip))
+    end
+    return table.concat(out, "\n")
+end
+
+function M.run(rest, ctx)
+    local a = ctx.argv or {}
+    local sub = a[1]
+    if not sub then return "usage: " .. M.usage end
+
+    if sub == "list" then return list_nodes() end
+    if sub == "serve" then
+        local on = (a[2] == "on")
+        local port = tonumber(a[3]) or 8899
+        local key = a[4]
+        local r, err = N.serve(on, port, key)
+        if not r then return "serve failed: " .. tostring(err) end
+        return r
+    end
+
+    local target = sub
+    local op = a[2]
+    if not op then
+        local r, err = N.call(target, "i")
+        if not r then return "node " .. target .. ": " .. tostring(err) end
+        return r
+    end
+
+    local pin = a[3]
+    local res, err
+    if op == "info" then
+        res, err = N.call(target, "i")
+    elseif op == "read" then
+        res, err = N.call(target, "r", pin)
+    elseif op == "high" then
+        res, err = N.call(target, "w", pin, 1)
+    elseif op == "low" then
+        res, err = N.call(target, "w", pin, 0)
+    elseif op == "toggle" then
+        res, err = N.call(target, "t", pin)
+    elseif op == "pulse" then
+        res, err = N.call(target, "p", pin, tonumber(a[4]) or 20000)
+    elseif op == "mode" then
+        res, err = N.call(target, "m", pin, a[4] or "out")
+    elseif op == "adc" then
+        res, err = N.call(target, "a", pin)
+    else
+        return "usage: " .. M.usage
+    end
+    if not res then return "node " .. target .. " " .. op .. ": " .. tostring(err) end
+    return string.format("node %s %s %s -> %s", target, op, tostring(pin or ""), res)
+end
+
+return M
+)LUA";
+const size_t kToolNodeLuaLen = sizeof(kToolNodeLua) - 1;
+
+const char kToolCapsLua[] = R"LUA(-- /runtime/tools/caps.lua —— 设备能力巡检（手动跑：caps [pin]）
+--
+-- 为什么不做成开机自检：写 GPIO 会动到正在被外设使用的脚（比如 I2C 的 SDA/SCL），
+-- 开机时跑容易把屏/音频总线搞死。所以改成手动命令，默认避让常见总线脚。
+--
+-- 检查项：
+--   gpio   选一个"大概率空闲"的脚做 写1→读1→写0→读0，再恢复输入
+--   pin    无效脚必须被拒绝（S3 的 22-25 / 26-32）
+--   net    dns / https 各一次（没联网就报 offline，不当故障）
+--   fs     分区余量
+local M = { name = "caps", usage = "caps [pin]  巡检 gpio / net / fs；pin 默认 33" }
+
+local function gpio_check(pin)
+    local out = {}
+    local ok_mode = pcall(gpio.mode, pin, "out")
+    if not ok_mode then
+        return "gpio=missing（当前固件没有 gpio 绑定）"
+    end
+    local ok1 = pcall(gpio.write, pin, 1)
+    local _, v1 = pcall(gpio.read, pin)
+    pcall(gpio.write, pin, 0)
+    local _, v0 = pcall(gpio.read, pin)
+    pcall(gpio.mode, pin, "in")
+    local line = string.format("gpio pin%d write=%s read1=%s read0=%s", pin,
+        ok1 and "ok" or "fail", tostring(v1), tostring(v0))
+    -- 无效脚必须报错
+    local ok_bad, bad = pcall(gpio.write, 26, 1)
+    local rejected = (not ok_bad) or bad == nil or bad == false
+    out[#out + 1] = line
+    out[#out + 1] = "pin26 " .. (rejected and "rejected(ok)" or "ACCEPTED(bug)")
+    return table.concat(out, "\n  ")
+end
+
+local function net_check()
+    if type(net) ~= "table" then return "net=missing（固件没编网络层）" end
+    local okd, ip = pcall(net.dns, "www.baidu.com")
+    if not okd or ip == nil then
+        return "net=offline（" .. tostring(ip) .. "）"
+    end
+    local okh, res = pcall(net.http, "https://www.baidu.com", "HEAD", nil, nil, 3000)
+    local https
+    if okh and type(res) == "table" then
+        https = "https=" .. tostring(res.status)
+    else
+        https = "https=fail(" .. tostring(res) .. ")"
+    end
+    return "dns=" .. tostring(ip) .. "  " .. https
+end
+
+local function fs_check()
+    if type(sys) ~= "table" or type(sys.filesystem) ~= "function" then return "fs=?" end
+    local ok, info = pcall(sys.filesystem)
+    if not ok or type(info) ~= "table" then return "fs=?" end
+    local parts = {}
+    for name, v in pairs(info) do
+        if type(v) == "table" and v.total then
+            parts[#parts + 1] = string.format("%s %s/%sKB", tostring(name), tostring(v.used),
+                tostring(v.total))
+        end
+    end
+    table.sort(parts)
+    return table.concat(parts, "  ")
+end
+
+function M.run(rest, ctx)
+    local pin = tonumber((ctx.argv or {})[1]) or 33
+    local lines = {
+        "-- caps --",
+        "  " .. gpio_check(math.floor(pin)),
+        "  " .. net_check(),
+        "  " .. fs_check(),
+    }
+    return table.concat(lines, "\n")
+end
+
+return M
+)LUA";
+const size_t kToolCapsLuaLen = sizeof(kToolCapsLua) - 1;
 
 const char kLibDkjsonLua[] = R"LUA(-- Module options:
 local always_try_using_lpeg = true
@@ -6037,7 +6274,7 @@ const char kSysStartupLua[] = R"LUA(-- /sys/startup.lua —— 系统 STARTUP（
 --
 -- 这样一来：屏驱不再编进固件，换屏只是往 /runtime/display 或 /sys 放一个 Lua；
 -- 同一个镜像只要是 ESP32-S3 就能跑，屏和板子的差异全在这儿消化。
-local M = { version = "1.6.4" }
+local M = { version = "1.6.5" }
 
 -- 标准库自检：__libs_ready 由 C 侧（agent_engine.cc kStdlibSetup）填空，
 -- 这里只负责把结果写进开机日志，方便串口一眼看出缺哪个库。
@@ -6116,6 +6353,59 @@ function M.display()
 
     -- 默认路线：不挂任何东西，原生 UI 独占屏幕
     return string.format("native(xiaozhi) %dx%d", w, h)
+end
+
+-- 提示音策略：小智原生 UI 每次切状态会播一声短音效（OGG_POPUP 之类），
+-- 这就是"显示的时候滴一声"的来源。这里默认关掉，只保留对话语音。
+-- 想恢复：把 /data/cue.txt 写成 1，或运行 sys.cue(true)。
+function M.cue()
+    local v = (read_file("/data/cue.txt") or "0"):gsub("%s+", "")
+    if type(sys) ~= "table" or type(sys.cue) ~= "function" then return "cue=?" end
+    local enable = (v == "1")     -- 没配置过就默认静音（关掉那声"滴"）
+    local ok, now = pcall(sys.cue, enable, false)   -- 第二个参数 false：只是生效，不再回写文件
+    if not ok then return "cue err" end
+    return "cue=" .. (now and "on" or "off")
+end
+
+-- 设备能力体检：GPIO 只在"能写能读回来"时才算 ok；网卡没连上不算错，只报状态。
+function M.capcheck()
+    local parts = {}
+    -- gpio：挑一个几乎不会接外设的脚，切成输出、拉高、读回、再切回输入
+    if type(gpio) == "table" then
+        local pin = 4
+        local ok1 = pcall(gpio.mode, pin, "out")
+        local ok2 = pcall(gpio.write, pin, 1)
+        local ok3, v1 = pcall(gpio.read, pin)
+        pcall(gpio.write, pin, 0)
+        local ok4, v0 = pcall(gpio.read, pin)
+        pcall(gpio.mode, pin, "in")
+        local good = ok1 and ok2 and ok3 and ok4 and v1 == 1 and v0 == 0
+        parts[#parts + 1] = "gpio=" .. (good and "ok" or "fail")
+        -- 无效脚必须明确报错，而不是"假装成功"
+        local okbad, bad = pcall(gpio.write, 26, 1)
+        local rejected = (not okbad) or bad == nil or bad == false
+        parts[#parts + 1] = "pin26=" .. (rejected and "rejected" or "ACCEPTED")
+    else
+        parts[#parts + 1] = "gpio=missing"
+    end
+    -- net：先 dns 再 https（没联网就直接标 offline，不当成故障）
+    if type(net) == "table" then
+        local okd, ip = pcall(net.dns, "www.baidu.com")
+        if not okd then
+            parts[#parts + 1] = "net=offline"
+        else
+            parts[#parts + 1] = "dns=" .. tostring(ip)
+            local okh, res = pcall(net.http, "https://www.baidu.com", "HEAD", nil, nil, 3000)
+            if okh and type(res) == "table" then
+                parts[#parts + 1] = "https=" .. tostring(res.status)
+            else
+                parts[#parts + 1] = "https=fail(" .. tostring(res) .. ")"
+            end
+        end
+    else
+        parts[#parts + 1] = "net=missing"
+    end
+    return table.concat(parts, " ")
 end
 
 function M.boot_log(line)
@@ -6224,10 +6514,12 @@ function M.run()
         tostring(i.psram_kb), tostring(i.panel_w), tostring(i.panel_h), tostring(i.free_kb)))
     local disp_msg = M.display()
     local libs_msg = libs_report()
+    local cue_msg = M.cue()
     M.boot_log(libs_msg)
-    return string.format("startup %s | chip=%s flash=%sMB psram=%sKB | %s | %s | %s | %s | %s",
+    M.boot_log(cue_msg)
+    return string.format("startup %s | chip=%s flash=%sMB psram=%sKB | %s | %s | %s | %s | %s | %s",
         M.version, tostring(i.chip), tostring(i.flash_mb), tostring(i.psram_kb), disp_msg, libs_msg,
-        M.crypto_check(), M.libcheck(), M.shellcheck())
+        M.crypto_check(), M.libcheck(), M.shellcheck(), cue_msg)
 end
 
 return M

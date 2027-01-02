@@ -4,6 +4,7 @@
 
 #include "agent_cache.h"
 #include "agent_engine.h"
+#include "agent_node.h"
 #include "agent_startup.h"
 #include "agent_fs.h"
 #include "agent_runtime.h"
@@ -63,6 +64,9 @@ void Agent::Initialize() {
 
     // 开机 STARTUP：C 写系统事实 → /sys/startup.lua 决定挂哪个屏、做什么
     agent::StartupOnce();
+
+    // 节点模式：/data/node.conf 写了 mode=on 才起 UDP 服务（裸板专用镜像用它被远程调度）
+    agent::AgentNode::StartIfEnabled();
 
     // mod 的画面由 Lua 任务自己按 5Hz 驱动，不额外开 timer
     LuaEngine::GetInstance().SetTick("agent_mod_tick", 200);

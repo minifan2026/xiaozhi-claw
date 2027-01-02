@@ -31,7 +31,7 @@ namespace agent {
 
 static const char* TAG = "agent_rt";
 
-static constexpr const char* kSeedVersion = "2.7.0";
+static constexpr const char* kSeedVersion = "2.7.1";
 
 struct SeedFile {
     const char* path;
@@ -58,6 +58,9 @@ static const SeedFile kSeeds[] = {
     {"/runtime/lib/sha256.lua", kLibSha256Lua, &kLibSha256LuaLen},
     {"/runtime/lib/pcmcp.lua", kLibPcmcpLua, &kLibPcmcpLuaLen},
     {"/runtime/lib/coreutils.lua", kLibCoreutilsLua, &kLibCoreutilsLuaLen},
+    {"/runtime/lib/node.lua", kLibNodeLua, &kLibNodeLuaLen},
+    {"/runtime/tools/node.lua", kToolNodeLua, &kToolNodeLuaLen},
+    {"/runtime/tools/caps.lua", kToolCapsLua, &kToolCapsLuaLen},
     {"/runtime/lib/dkjson.lua", kLibDkjsonLua, &kLibDkjsonLuaLen},
     {"/runtime/lib/json.lua", kLibJsonLua, &kLibJsonLuaLen},
     {"/runtime/lib/lfs.lua", kLibLfsLua, &kLibLfsLuaLen},

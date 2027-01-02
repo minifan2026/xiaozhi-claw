@@ -10,7 +10,7 @@
 --
 -- 这样一来：屏驱不再编进固件，换屏只是往 /runtime/display 或 /sys 放一个 Lua；
 -- 同一个镜像只要是 ESP32-S3 就能跑，屏和板子的差异全在这儿消化。
-local M = { version = "1.6.4" }
+local M = { version = "1.6.5" }
 
 -- 标准库自检：__libs_ready 由 C 侧（agent_engine.cc kStdlibSetup）填空，
 -- 这里只负责把结果写进开机日志，方便串口一眼看出缺哪个库。
@@ -89,6 +89,59 @@ function M.display()
 
     -- 默认路线：不挂任何东西，原生 UI 独占屏幕
     return string.format("native(xiaozhi) %dx%d", w, h)
+end
+
+-- 提示音策略：小智原生 UI 每次切状态会播一声短音效（OGG_POPUP 之类），
+-- 这就是"显示的时候滴一声"的来源。这里默认关掉，只保留对话语音。
+-- 想恢复：把 /data/cue.txt 写成 1，或运行 sys.cue(true)。
+function M.cue()
+    local v = (read_file("/data/cue.txt") or "0"):gsub("%s+", "")
+    if type(sys) ~= "table" or type(sys.cue) ~= "function" then return "cue=?" end
+    local enable = (v == "1")     -- 没配置过就默认静音（关掉那声"滴"）
+    local ok, now = pcall(sys.cue, enable, false)   -- 第二个参数 false：只是生效，不再回写文件
+    if not ok then return "cue err" end
+    return "cue=" .. (now and "on" or "off")
+end
+
+-- 设备能力体检：GPIO 只在"能写能读回来"时才算 ok；网卡没连上不算错，只报状态。
+function M.capcheck()
+    local parts = {}
+    -- gpio：挑一个几乎不会接外设的脚，切成输出、拉高、读回、再切回输入
+    if type(gpio) == "table" then
+        local pin = 4
+        local ok1 = pcall(gpio.mode, pin, "out")
+        local ok2 = pcall(gpio.write, pin, 1)
+        local ok3, v1 = pcall(gpio.read, pin)
+        pcall(gpio.write, pin, 0)
+        local ok4, v0 = pcall(gpio.read, pin)
+        pcall(gpio.mode, pin, "in")
+        local good = ok1 and ok2 and ok3 and ok4 and v1 == 1 and v0 == 0
+        parts[#parts + 1] = "gpio=" .. (good and "ok" or "fail")
+        -- 无效脚必须明确报错，而不是"假装成功"
+        local okbad, bad = pcall(gpio.write, 26, 1)
+        local rejected = (not okbad) or bad == nil or bad == false
+        parts[#parts + 1] = "pin26=" .. (rejected and "rejected" or "ACCEPTED")
+    else
+        parts[#parts + 1] = "gpio=missing"
+    end
+    -- net：先 dns 再 https（没联网就直接标 offline，不当成故障）
+    if type(net) == "table" then
+        local okd, ip = pcall(net.dns, "www.baidu.com")
+        if not okd then
+            parts[#parts + 1] = "net=offline"
+        else
+            parts[#parts + 1] = "dns=" .. tostring(ip)
+            local okh, res = pcall(net.http, "https://www.baidu.com", "HEAD", nil, nil, 3000)
+            if okh and type(res) == "table" then
+                parts[#parts + 1] = "https=" .. tostring(res.status)
+            else
+                parts[#parts + 1] = "https=fail(" .. tostring(res) .. ")"
+            end
+        end
+    else
+        parts[#parts + 1] = "net=missing"
+    end
+    return table.concat(parts, " ")
 end
 
 function M.boot_log(line)
@@ -197,10 +250,12 @@ function M.run()
         tostring(i.psram_kb), tostring(i.panel_w), tostring(i.panel_h), tostring(i.free_kb)))
     local disp_msg = M.display()
     local libs_msg = libs_report()
+    local cue_msg = M.cue()
     M.boot_log(libs_msg)
-    return string.format("startup %s | chip=%s flash=%sMB psram=%sKB | %s | %s | %s | %s | %s",
+    M.boot_log(cue_msg)
+    return string.format("startup %s | chip=%s flash=%sMB psram=%sKB | %s | %s | %s | %s | %s | %s",
         M.version, tostring(i.chip), tostring(i.flash_mb), tostring(i.psram_kb), disp_msg, libs_msg,
-        M.crypto_check(), M.libcheck(), M.shellcheck())
+        M.crypto_check(), M.libcheck(), M.shellcheck(), cue_msg)
 end
 
 return M

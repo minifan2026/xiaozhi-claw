@@ -13,17 +13,22 @@
 // 于是把 Lua 侧习惯的调用（http/tcp/dns）在 C 层用 lwIP + esp_http_client 落地。
 
 #include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <strings.h>
 #include <unistd.h>
 
+#include <cstdio>
+
 #include <cJSON.h>
 #include <esp_chip_info.h>
 #include <esp_heap_caps.h>
 #include <esp_http_client.h>
 #include <esp_crt_bundle.h>
+#include <esp_netif.h>
 #include <esp_log.h>
 #include <esp_system.h>
 #include <esp_rom_sys.h>
@@ -41,6 +46,7 @@
 #include "agent/agent_engine.h"
 #include "agent/agent_fs.h"
 #include "agent/agent_ui.h"
+#include "application.h"
 #include "mcp_server.h"
 #include "sdkconfig.h"
 
@@ -260,6 +266,25 @@ int l_sys_mod_autostart(lua_State* L) {
     return 1;
 }
 
+// sys.cue([enable]) —— 提示音总开关（OGG_POPUP / OGG_SUCCESS 这类"滴"的一声）
+// 无参时返回当前是否开启；带参设置并写 /data/cue.txt，开机由 startup 读回来。
+// 对话语音不受影响，只关短音效。
+int l_sys_cue(lua_State* L) {
+    auto& audio = Application::GetInstance().GetAudioService();
+    if (lua_gettop(L) == 0) {
+        lua_pushboolean(L, !audio.cue_muted());
+        return 1;
+    }
+    bool enable = lua_toboolean(L, 1) != 0;
+    bool persist = (lua_gettop(L) >= 2) ? (lua_toboolean(L, 2) != 0) : true;
+    audio.SetCueMuted(!enable);
+    if (persist) {
+        AgentFs::GetInstance().WriteFile("/data/cue.txt", enable ? "1" : "0");
+    }
+    lua_pushboolean(L, enable);
+    return 1;
+}
+
 int l_ui_size(lua_State* L) {
     int w = 0, h = 0;
     AgentUI::GetInstance().ScreenSize(&w, &h);
@@ -472,58 +497,85 @@ int l_ui_unbind_button(lua_State* L) {
 
 // ---------------- gpio ----------------
 
+// S3 上真正能用的引脚：GPIO_IS_VALID_GPIO 已经排掉 22~25（不存在）
+// 以及 26~32（SPI flash / PSRAM 专用）。所有入口都必须先过这一关，
+// 否则写一个不存在的脚会"返回成功但什么也没发生"，最难查。
+static bool PinUsable(int pin) {
+    return pin >= 0 && pin < GPIO_NUM_MAX &&
+           GPIO_IS_VALID_GPIO(static_cast<gpio_num_t>(pin));
+}
+
+static int PushPinError(lua_State* L, int pin) {
+    lua_pushnil(L);
+    lua_pushfstring(L, "invalid pin %d（本板可用 0-21、33-48；22-25 不存在，26-32 被 flash/PSRAM 占用）", pin);
+    return 2;
+}
+
 int l_gpio_mode(lua_State* L) {
     int pin = static_cast<int>(luaL_checkinteger(L, 1));
     const char* mode = luaL_optstring(L, 2, "in");
-    if (pin < 0 || pin >= GPIO_NUM_MAX) {
-        PushError(L, "invalid pin");
-        return 2;
-    }
+    if (!PinUsable(pin)) return PushPinError(L, pin);
     gpio_config_t cfg = {};
     cfg.pin_bit_mask = 1ULL << pin;
     cfg.intr_type = GPIO_INTR_DISABLE;
     if (strcmp(mode, "out") == 0) {
         cfg.mode = GPIO_MODE_OUTPUT;
+    } else if (strcmp(mode, "out_od") == 0) {
+        cfg.mode = GPIO_MODE_INPUT_OUTPUT_OD;   // 开漏输出（I2C/共享总线）
+        cfg.pull_up_en = GPIO_PULLUP_ENABLE;
     } else if (strcmp(mode, "in_pullup") == 0) {
         cfg.mode = GPIO_MODE_INPUT;
         cfg.pull_up_en = GPIO_PULLUP_ENABLE;
-    } else {
+    } else if (strcmp(mode, "in_pulldown") == 0) {
         cfg.mode = GPIO_MODE_INPUT;
+        cfg.pull_down_en = GPIO_PULLDOWN_ENABLE;
+    } else if (strcmp(mode, "in") == 0) {
+        cfg.mode = GPIO_MODE_INPUT;
+    } else {
+        lua_pushnil(L);
+        lua_pushfstring(L, "unknown mode '%s'（out / out_od / in / in_pullup / in_pulldown）", mode);
+        return 2;
     }
     esp_err_t err = gpio_config(&cfg);
     lua_pushboolean(L, err == ESP_OK);
+    if (err != ESP_OK) {
+        lua_pushstring(L, esp_err_to_name(err));
+        return 2;
+    }
     return 1;
 }
 
 int l_gpio_write(lua_State* L) {
     int pin = static_cast<int>(luaL_checkinteger(L, 1));
     int level = static_cast<int>(luaL_checkinteger(L, 2));
-    if (pin < 0 || pin >= GPIO_NUM_MAX) {
-        PushError(L, "invalid pin");
+    if (!PinUsable(pin)) return PushPinError(L, pin);
+    auto gpio = static_cast<gpio_num_t>(pin);
+    // 直接写一个还处于输入态的脚是无效操作，这里顺手切成输出，避免"写了没反应"
+    gpio_set_direction(gpio, GPIO_MODE_OUTPUT);
+    esp_err_t err = gpio_set_level(gpio, level ? 1 : 0);
+    if (err != ESP_OK) {
+        lua_pushnil(L);
+        lua_pushstring(L, esp_err_to_name(err));
         return 2;
     }
-    gpio_set_level(static_cast<gpio_num_t>(pin), level ? 1 : 0);
     lua_pushboolean(L, 1);
     return 1;
 }
 
 int l_gpio_read(lua_State* L) {
     int pin = static_cast<int>(luaL_checkinteger(L, 1));
-    if (pin < 0 || pin >= GPIO_NUM_MAX) {
-        PushError(L, "invalid pin");
-        return 2;
-    }
+    if (!PinUsable(pin)) return PushPinError(L, pin);
     lua_pushinteger(L, gpio_get_level(static_cast<gpio_num_t>(pin)));
     return 1;
 }
 
-// 扫描：把可读的引脚过一遍，返回 pin -> level 的表。
+// 扫描：把可用引脚过一遍，返回 pin -> level 的表。
 // 只做"能读就读"，不去改任何引脚的方向（避免打断正在用的外设）。
 int l_gpio_scan(lua_State* L) {
     lua_newtable(L);
     lua_newtable(L);  // levels
     for (int pin = 0; pin < GPIO_NUM_MAX; ++pin) {
-        if (!GPIO_IS_VALID_GPIO(pin)) {
+        if (!GPIO_IS_VALID_GPIO(static_cast<gpio_num_t>(pin))) {
             continue;
         }
         lua_pushinteger(L, gpio_get_level(static_cast<gpio_num_t>(pin)));
@@ -531,16 +583,34 @@ int l_gpio_scan(lua_State* L) {
     }
     lua_setfield(L, -2, "levels");
 
-    lua_newtable(L);  // usage：哪些引脚已经被占用（按 board 的已知 BUS 判断太细，这里给前端能力占位）
-    lua_pushstring(L, "0..GPIO_NUM_MAX");
-    lua_setfield(L, -2, "range");
+    lua_newtable(L);  // pins 元信息
+    lua_pushstring(L, "0-21,33-48");
+    lua_setfield(L, -2, "usable");
+    lua_pushstring(L, "22-25 不存在；26-32 flash/PSRAM 占用；19/20 是 USB-JTAG；43/44 是串口 TX/RX");
+    lua_setfield(L, -2, "reserved");
     lua_setfield(L, -2, "pins");
     return 1;
 }
 
 // ---------------- net ----------------
 
+// 联网前置判断：没有拿到 IP 就直接失败返回。
+// 没有这一层，esp_http_client / getaddrinfo 会在 agent 任务里阻塞好几秒，
+// 而 agent 任务受任务看门狗监控 —— 表现就是"用一下网络整台机器重启"。
+static bool NetReady() {
+    esp_netif_t* netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (netif == nullptr) return false;
+    esp_netif_ip_info_t info = {};
+    if (esp_netif_get_ip_info(netif, &info) != ESP_OK) return false;
+    return info.ip.addr != 0;
+}
+
 int l_net_dns(lua_State* L) {
+    if (!NetReady()) {
+        lua_pushnil(L);
+        lua_pushstring(L, "network down：设备还没连上 WiFi（先去配网）");
+        return 2;
+    }
     const char* host = luaL_checkstring(L, 1);
     struct addrinfo hints = {};
     hints.ai_family = AF_INET;
@@ -561,11 +631,9 @@ int l_net_dns(lua_State* L) {
 
 int l_gpio_toggle(lua_State* L) {
     int pin = static_cast<int>(luaL_checkinteger(L, 1));
-    if (pin < 0 || pin >= GPIO_NUM_MAX) {
-        PushError(L, "invalid pin");
-        return 2;
-    }
+    if (!PinUsable(pin)) return PushPinError(L, pin);
     auto gpio = static_cast<gpio_num_t>(pin);
+    gpio_set_direction(gpio, GPIO_MODE_OUTPUT);
     int level = gpio_get_level(gpio) ? 0 : 1;
     gpio_set_level(gpio, level);
     lua_pushinteger(L, level);
@@ -576,47 +644,60 @@ int l_gpio_toggle(lua_State* L) {
 int l_gpio_pulse(lua_State* L) {
     int pin = static_cast<int>(luaL_checkinteger(L, 1));
     int us = static_cast<int>(luaL_optinteger(L, 2, 10));
-    if (pin < 0 || pin >= GPIO_NUM_MAX || us <= 0) {
-        PushError(L, "invalid args");
+    if (!PinUsable(pin) || us <= 0) {
+        lua_pushnil(L);
+        lua_pushstring(L, "pulse: 参数不合法（引脚或微秒数）");
         return 2;
     }
     auto gpio = static_cast<gpio_num_t>(pin);
+    gpio_set_direction(gpio, GPIO_MODE_OUTPUT);
     gpio_set_level(gpio, 1);
     esp_rom_delay_us(static_cast<uint32_t>(us));
     gpio_set_level(gpio, 0);
     return 0;
 }
 
-// gpio.adc(channel) —— 一次性采样，返回原始值（0..4095）
+// gpio.adc(ch) —— 一次性采样，返回原始值（0..4095）
+// ch 0-9 → ADC1，ch 10-19 → ADC2。句柄缓存复用，避免每次采样都 init/del 一遍。
+static adc_oneshot_unit_handle_t g_adc_handle[2] = {nullptr, nullptr};
+
+static adc_oneshot_unit_handle_t GetAdcUnit(int idx) {
+    if (idx < 0 || idx > 1) return nullptr;
+    if (g_adc_handle[idx] != nullptr) return g_adc_handle[idx];
+    adc_oneshot_unit_init_cfg_t init_cfg = {};
+    init_cfg.unit_id = (idx == 0) ? ADC_UNIT_1 : ADC_UNIT_2;
+    adc_oneshot_unit_handle_t handle = nullptr;
+    if (adc_oneshot_new_unit(&init_cfg, &handle) != ESP_OK) return nullptr;
+    g_adc_handle[idx] = handle;
+    return handle;
+}
+
 int l_gpio_adc(lua_State* L) {
     int channel = static_cast<int>(luaL_checkinteger(L, 1));
-    adc_unit_t unit = ADC_UNIT_1;
-    if (channel >= 8) {
-        unit = ADC_UNIT_2;
-        channel -= 8;
-    }
-    if (channel < 0 || channel > 9) {
-        PushError(L, "invalid adc channel");
+    if (channel < 0 || channel > 19) {
+        lua_pushnil(L);
+        lua_pushstring(L, "invalid adc channel（0-9 = ADC1，10-19 = ADC2）");
         return 2;
     }
-    adc_oneshot_unit_handle_t handle = nullptr;
-    adc_oneshot_unit_init_cfg_t init_cfg = {};
-    init_cfg.unit_id = unit;
-    if (adc_oneshot_new_unit(&init_cfg, &handle) != ESP_OK) {
-        PushError(L, "adc init failed");
+    int unit_idx = channel / 10;
+    int chan = channel % 10;
+    adc_oneshot_unit_handle_t handle = GetAdcUnit(unit_idx);
+    if (handle == nullptr) {
+        lua_pushnil(L);
+        lua_pushstring(L, "adc unit init failed");
         return 2;
     }
     adc_oneshot_chan_cfg_t chan_cfg = {};
     chan_cfg.atten = ADC_ATTEN_DB_12;
     chan_cfg.bitwidth = ADC_BITWIDTH_DEFAULT;
-    esp_err_t err = adc_oneshot_config_channel(handle, static_cast<adc_channel_t>(channel), &chan_cfg);
+    esp_err_t err = adc_oneshot_config_channel(handle, static_cast<adc_channel_t>(chan), &chan_cfg);
     int raw = -1;
     if (err == ESP_OK) {
-        err = adc_oneshot_read(handle, static_cast<adc_channel_t>(channel), &raw);
+        err = adc_oneshot_read(handle, static_cast<adc_channel_t>(chan), &raw);
     }
-    adc_oneshot_del_unit(handle);
     if (err != ESP_OK) {
-        PushError(L, "adc read failed");
+        lua_pushnil(L);
+        lua_pushfstring(L, "adc read failed: %s（ADC2 在 WiFi 打开时不可用）", esp_err_to_name(err));
         return 2;
     }
     lua_pushinteger(L, raw);
@@ -624,6 +705,11 @@ int l_gpio_adc(lua_State* L) {
 }
 // TCP 连通性探测：等价于 shell 里的 ping，但走的是设备真的能用的 lwIP socket。
 int l_net_probe(lua_State* L) {
+    if (!NetReady()) {
+        lua_pushnil(L);
+        lua_pushstring(L, "network down：设备还没连上 WiFi");
+        return 2;
+    }
     const char* host = luaL_checkstring(L, 1);
     int port = static_cast<int>(luaL_optinteger(L, 2, 80));
     int timeout_ms = static_cast<int>(luaL_optinteger(L, 3, 3000));
@@ -645,12 +731,32 @@ int l_net_probe(lua_State* L) {
         PushError(L, "socket failed");
         return 2;
     }
-    struct timeval tv = {timeout_ms / 1000, (timeout_ms % 1000) * 1000};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    // 非阻塞 connect + select：之前用阻塞 connect，遇到不通的地址会卡住整个 agent 线程，
+    // 表现就是"ping 一下超时、然后整台机器没反应"。
+    int flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 
     lua_newtable(L);
     int64_t start = esp_timer_get_time();
     int rc = connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr));
+    if (rc < 0 && errno == EINPROGRESS) {
+        fd_set wf;
+        FD_ZERO(&wf);
+        FD_SET(fd, &wf);
+        struct timeval tv = {timeout_ms / 1000, (timeout_ms % 1000) * 1000};
+        int sel = select(fd + 1, nullptr, &wf, nullptr, &tv);
+        if (sel > 0) {
+            int so_err = 0;
+            socklen_t len = sizeof(so_err);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &len) == 0 && so_err == 0) {
+                rc = 0;
+            } else {
+                rc = -1;
+            }
+        } else {
+            rc = -1;   // 超时或 select 出错
+        }
+    }
     int64_t cost_ms = (esp_timer_get_time() - start) / 1000;
     close(fd);
 
@@ -769,8 +875,13 @@ int l_net_http(lua_State* L) {
     }
     if (timeout_ms < 1000) {
         timeout_ms = 1000;
-    } else if (timeout_ms > 60000) {
-        timeout_ms = 60000;
+    } else if (timeout_ms > 20000) {
+        timeout_ms = 20000;   // 上限压低：agent 任务被任务看门狗盯着，不能无限等
+    }
+    if (!NetReady()) {
+        lua_pushnil(L);
+        lua_pushstring(L, "network down：设备还没连上 WiFi（先去配网）");
+        return 2;
     }
 
     HttpCollector collector;
@@ -858,6 +969,128 @@ int l_net_http(lua_State* L) {
         lua_pushboolean(L, 1);
         lua_setfield(L, -2, "tls");
     }
+    return 1;
+}
+
+// ---------------- 设备互联（节点） ----------------
+// 协议见 agent_node.h：一行文本、UDP。
+// net.node_call(ip, "w 4 1" | 完整帧 "XZ1 key w 4 1", [port], [timeout_ms]) -> 应答字符串
+// net.discover([timeout_ms]) -> { {name=,ip=,port=}, ... }
+int l_net_node_call(lua_State* L) {
+    if (!NetReady()) {
+        lua_pushnil(L);
+        lua_pushstring(L, "network down：本机还没连上 WiFi");
+        return 2;
+    }
+    const char* ip = luaL_checkstring(L, 1);
+    const char* body = luaL_checkstring(L, 2);
+    int port = static_cast<int>(luaL_optinteger(L, 3, 8899));
+    int timeout_ms = static_cast<int>(luaL_optinteger(L, 4, 1500));
+
+    std::string frame;
+    if (strncmp(body, "XZ1 ", 4) == 0) {
+        frame = body;
+    } else {
+        frame = std::string("XZ1  ") + body;   // 空 token，由 Lua 侧拼好密钥
+    }
+
+    struct sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    if (inet_pton(AF_INET, ip, &addr.sin_addr) != 1) {
+        lua_pushnil(L);
+        lua_pushfstring(L, "bad ip: %s", ip);
+        return 2;
+    }
+    int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd < 0) {
+        lua_pushnil(L);
+        lua_pushstring(L, "socket failed");
+        return 2;
+    }
+    struct timeval tv = {timeout_ms / 1000, (timeout_ms % 1000) * 1000};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    if (sendto(fd, frame.c_str(), frame.size(), 0,
+               reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
+        close(fd);
+        lua_pushnil(L);
+        lua_pushstring(L, "send failed");
+        return 2;
+    }
+    char buf[512];
+    struct sockaddr_in from = {};
+    socklen_t from_len = sizeof(from);
+    int n = recvfrom(fd, buf, sizeof(buf) - 1, 0, reinterpret_cast<struct sockaddr*>(&from), &from_len);
+    close(fd);
+    if (n <= 0) {
+        lua_pushnil(L);
+        lua_pushstring(L, "timeout");
+        return 2;
+    }
+    buf[n] = '\0';
+    lua_pushlstring(L, buf, static_cast<size_t>(n));
+    return 1;
+}
+
+int l_net_discover(lua_State* L) {
+    int timeout_ms = static_cast<int>(luaL_optinteger(L, 1, 2500));
+    int port = static_cast<int>(luaL_optinteger(L, 2, 8899));
+
+    int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    lua_newtable(L);
+    if (!NetReady()) {
+        lua_pushstring(L, "network down");
+        lua_setfield(L, -2, "error");
+        close(fd);
+        return 1;
+    }
+    if (fd < 0) return 1;
+    int opt = 1;
+    setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &opt, sizeof(opt));
+    struct timeval tv = {0, 200 * 1000};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_in bc = {};
+    bc.sin_family = AF_INET;
+    bc.sin_port = htons(static_cast<uint16_t>(port));
+    bc.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+    const char probe[] = "XZD";
+    // 广播发三次，抵消丢包
+    for (int i = 0; i < 3; ++i) {
+        sendto(fd, probe, 3, 0, reinterpret_cast<struct sockaddr*>(&bc), sizeof(bc));
+        vTaskDelay(pdMS_TO_TICKS(30));
+    }
+
+    int64_t deadline = esp_timer_get_time() + static_cast<int64_t>(timeout_ms) * 1000;
+    int idx = 1;
+    char buf[512];
+    while (esp_timer_get_time() < deadline) {
+        struct sockaddr_in from = {};
+        socklen_t from_len = sizeof(from);
+        int n = recvfrom(fd, buf, sizeof(buf) - 1, 0, reinterpret_cast<struct sockaddr*>(&from), &from_len);
+        if (n <= 0) continue;
+        buf[n] = '\0';
+        // XZN <name> <port> <chip>
+        char name[64] = {0};
+        int nport = 0;
+        char chip[24] = {0};
+        if (sscanf(buf, "XZN %63s %d %23s", name, &nport, chip) >= 2) {
+            char ip[32] = {0};
+            inet_ntoa_r(from.sin_addr, ip, sizeof(ip));
+            lua_newtable(L);
+            lua_pushstring(L, name);
+            lua_setfield(L, -2, "name");
+            lua_pushstring(L, ip);
+            lua_setfield(L, -2, "ip");
+            lua_pushinteger(L, nport);
+            lua_setfield(L, -2, "port");
+            lua_pushstring(L, chip);
+            lua_setfield(L, -2, "chip");
+            lua_rawseti(L, -2, idx++);
+        }
+    }
+    close(fd);
     return 1;
 }
 
@@ -1110,6 +1343,7 @@ void LuaEngine::InstallBindings() {
         {"info", l_sys_info},
         {"filesystem", l_sys_filesystem},
         {"mod_autostart_enabled", l_sys_mod_autostart},
+        {"cue", l_sys_cue},
         {nullptr, nullptr},
     };
     static const luaL_Reg fs_fns[] = {
@@ -1157,6 +1391,8 @@ void LuaEngine::InstallBindings() {
         {"insecure", l_net_insecure},
         {"probe", l_net_probe},
         {"dns", l_net_dns},
+        {"node_call", l_net_node_call},
+        {"discover", l_net_discover},
         {nullptr, nullptr},
     };
     static const luaL_Reg mcp_fns[] = {

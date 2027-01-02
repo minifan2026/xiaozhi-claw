@@ -157,6 +157,10 @@ public:
     bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false);
     std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue();
     void PlaySound(const std::string_view& sound);
+    // 提示音总开关：关掉之后所有内置短音效（OGG_POPUP / OGG_SUCCESS 等）都不再出声，
+    // 对话语音（走解码队列）不受影响。agent 侧 sys.cue(false) 就是改这个。
+    void SetCueMuted(bool muted) { cue_muted_ = muted; }
+    bool cue_muted() const { return cue_muted_; }
     bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples);
     void ResetDecoder();
     void SetModelsList(srmodel_list_t* models_list);
@@ -219,6 +223,7 @@ private:
     bool device_aec_enabled_ = false;
 #endif
     std::atomic<bool> service_stopped_{true};
+    std::atomic<bool> cue_muted_{false};
     std::atomic<bool> audio_input_need_warmup_{false};
 
     esp_timer_handle_t audio_power_timer_ = nullptr;

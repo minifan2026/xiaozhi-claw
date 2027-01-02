@@ -820,15 +820,22 @@ function C.wget(rest, ctx)
     local url = args[1]
     if not url then return "usage: " .. M.usage("wget") end
     if not url:match("^https?://") then url = "http://" .. url end
-    local res, err = http_get(url)
-    if not res then return "wget: " .. tostring(err) end
-    local body = res.body or ""
     local target = opts.o or opts.O
     if not target then
         local name = basename(url:gsub("%?.*$", ""))
         if name == "" or name == "/" then name = "index.html" end
         target = "/data/" .. name
     end
+    -- 走流式下载：不把整个文件塞进 Lua 字符串，也绕开 net.http 的 64KB 上限
+    if net.download then
+        local ok, res = pcall(net.download, url, target, 30000)
+        if not ok then return "wget: " .. tostring(res) end
+        if type(res) ~= "table" then return "wget: " .. tostring(res) end
+        return string.format("HTTP %s  %s bytes -> %s", tostring(res.status), tostring(res.size), target)
+    end
+    local res, err = http_get(url)
+    if not res then return "wget: " .. tostring(err) end
+    local body = res.body or ""
     local ok, werr = write(target, body)
     if not ok then return "wget: " .. tostring(werr) end
     return string.format("HTTP %s  %s  %d bytes -> %s", tostring(res.status), M.human(#body), #body, target)
@@ -840,6 +847,13 @@ function C.curl(rest, ctx)
     if not url then return "usage: " .. M.usage("curl") end
     if not url:match("^https?://") then url = "http://" .. url end
     local method = opts.X or (opts.d and "POST" or "GET")
+    -- -o 落盘：只对 GET 用流式；带方法/带 body 的请求还是走 net.http
+    if opts.o and method == "GET" and net.download then
+        local ok, res = pcall(net.download, url, opts.o, 30000)
+        if not ok then return "curl: " .. tostring(res) end
+        if type(res) ~= "table" then return "curl: " .. tostring(res) end
+        return string.format("HTTP %s  %s bytes -> %s", tostring(res.status), tostring(res.size), opts.o)
+    end
     local ok, res = pcall(net.http, method, url, opts.d, nil, 15000)
     if not ok then return "curl: " .. tostring(res) end
     if type(res) ~= "table" then return "curl: 空响应" end

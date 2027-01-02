@@ -851,6 +851,10 @@ void AudioService::SetLocalCommandsActive(bool active) {
 void AudioService::SetCallbacks(AudioServiceCallbacks& callbacks) { callbacks_ = callbacks; }
 
 void AudioService::PlaySound(const std::string_view& ogg) {
+    if (cue_muted_) {
+        // 提示音被关掉了（agent 的 sys.cue(false)）：直接丢弃，不去开功放、不占队列。
+        return;
+    }
     if (!codec_->output_enabled()) {
         esp_timer_stop(audio_power_timer_);
         esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);

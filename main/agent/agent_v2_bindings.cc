@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 
 #include "esp_http_client.h"
+#include "esp_crt_bundle.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_ota_ops.h"
@@ -240,14 +241,41 @@ static int l_net_download(lua_State* L) {
     const char* url = luaL_checkstring(L, 1);
     const char* path = luaL_checkstring(L, 2);
     int timeout = static_cast<int>(luaL_optinteger(L, 3, 30000));
+    bool insecure = false;
+    int headers_index = 0;
+    if (lua_istable(L, 4)) {
+        headers_index = 4;
+        lua_getfield(L, 4, "insecure");
+        insecure = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+        lua_getfield(L, 4, "timeout");
+        if (lua_isnumber(L, -1)) timeout = static_cast<int>(lua_tointeger(L, -1));
+        lua_pop(L, 1);
+    }
     if (path[0] != '/') return luaL_error(L, "download: absolute path required");
 
     esp_http_client_config_t cfg = {};
     cfg.url = url;
     cfg.timeout_ms = timeout;
     cfg.buffer_size = 4096;
+    // https 必须要挂证书包，否则握手一定失败（与 net.http 保持一致）
+    if (strncasecmp(url, "https://", 8) == 0 && !insecure) {
+        cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    }
+    cfg.skip_cert_common_name_check = insecure;
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (client == nullptr) return luaL_error(L, "download: init failed");
+
+    // 自定义请求头（例如 Authorization / X-Key）
+    if (headers_index > 0) {
+        lua_pushnil(L);
+        while (lua_next(L, headers_index) != 0) {
+            if (lua_isstring(L, -2) && lua_isstring(L, -1)) {
+                esp_http_client_set_header(client, lua_tostring(L, -2), lua_tostring(L, -1));
+            }
+            lua_pop(L, 1);
+        }
+    }
 
     if (esp_http_client_open(client, 0) != ESP_OK) {
         esp_http_client_cleanup(client);
