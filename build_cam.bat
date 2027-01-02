@@ -1,5 +1,5 @@
 @echo off
-REM 征程(征辰) AI Camera 版构建：独立 build 目录 + 独立 sdkconfig，不动主板的构建
+REM Build for Zhengchen AI Camera board (320x240 LCD + CAM). Separate build dir and sdkconfig.
 set IDF_TOOLS_PATH=C:\Espressif
 set IDF_PYTHON_ENV_PATH=C:\Espressif\python_env\idf6.0_py3.11_env
 set IDF_PATH=C:\Espressif\frameworks\esp-idf-v6.0.2

@@ -27,7 +27,19 @@ end
 function M.attributes(path, field)
     if type(path) ~= "string" then return nil, "path must be a string" end
     local ok, st = pcall(function() return fs().stat(path) end)
-    if not ok or st == nil then return nil, string.format("%s: No such file or directory", path) end
+    if not ok or st == nil then
+        -- SPIFFS 是扁平文件系统：目录是虚拟的，stat("/data") 这类挂载根会失败，
+        -- 但能 list 出来就一定是个目录。所以 stat 失败时用 list 兜一层。
+        local is_dir = false
+        if type(fs().list) == "function" then
+            local lok, items = pcall(fs().list, path)
+            is_dir = lok and items ~= nil
+        end
+        if not is_dir then
+            return nil, string.format("%s: No such file or directory", path)
+        end
+        st = { type = "dir", size = 0, mtime = 0 }
+    end
     local t = {
         mode = (st.type == "dir") and "directory" or "file",
         size = tonumber(st.size) or 0,

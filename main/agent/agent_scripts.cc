@@ -2473,8 +2473,9 @@ check("ssl", function()
 end)
 check("re", function()
     local re = require("re")
-    local m = re.match("^[a-z]+", "hello world")
-    return m == "hello", tostring(m)
+    -- 注意两点：re.match(subject, pattern) 无捕获时返回结束位置，取子串用 re.find；re 语法里不要用 ^ 锚点
+    local i, e = re.find("abc123", "[a-z]+")
+    return i == 1 and e == 3, tostring(i) .. "," .. tostring(e)
 end)
 
 function M.run(rest, ctx)
@@ -4624,7 +4625,19 @@ end
 function M.attributes(path, field)
     if type(path) ~= "string" then return nil, "path must be a string" end
     local ok, st = pcall(function() return fs().stat(path) end)
-    if not ok or st == nil then return nil, string.format("%s: No such file or directory", path) end
+    if not ok or st == nil then
+        -- SPIFFS 是扁平文件系统：目录是虚拟的，stat("/data") 这类挂载根会失败，
+        -- 但能 list 出来就一定是个目录。所以 stat 失败时用 list 兜一层。
+        local is_dir = false
+        if type(fs().list) == "function" then
+            local lok, items = pcall(fs().list, path)
+            is_dir = lok and items ~= nil
+        end
+        if not is_dir then
+            return nil, string.format("%s: No such file or directory", path)
+        end
+        st = { type = "dir", size = 0, mtime = 0 }
+    end
     local t = {
         mode = (st.type == "dir") and "directory" or "file",
         size = tonumber(st.size) or 0,
@@ -4715,27 +4728,27 @@ const char kLibStructLua[] = R"LUA(-- /runtime/lib/struct.lua —— struct 兼�
 -- （b/B/h/H/i/I/l/L/f/d/c<n>/x/z/s<n> ...），所以设备上不必再背一份实现，
 -- 直接转给 5.4 的 string.pack/unpack，行为与官方版对齐，还更快。
 --
---   struct.pack(fmt, ...)          -> packed [, next_offset]
---   struct.pack(fmt, offset, ...)   -> 从 offset 起覆盖
+--   struct.pack(fmt, ...)           -> packed [, next_offset]
+--   struct.packinto(fmt, off, ...)  -> packed [, 写入后的 offset]
 --   struct.unpack(fmt, s[, offset]) -> v1, v2, ..., next_offset
 --   struct.size(fmt)                -> 字节数
 local M = { _VERSION = "struct 1.0 (device shim over string.pack)" }
 
 local unpack = table.unpack or unpack
 
-local function is_number(v)
-    return type(v) == "number"
+function M.pack(fmt, ...)
+    -- 注意：不能靠"第一个参数是不是数字"来判断 offset —— 那样
+    -- struct.pack(">I2", 0x1234) 里的 0x1234 会被当成偏移吞掉。
+    -- 官方 struct 本来也只有 pack(fmt, ...)，这里保持同样的签名。
+    local n = select("#", ...)
+    local data = string.pack(fmt, ...)
+    return data, 1 + #data
 end
 
-function M.pack(fmt, ...)
-    local args = table.pack(...)
-    local off = 1
-    if args.n > 0 and is_number(args[1]) then
-        off = math.floor(args[1])
-        args = table.pack(select(2, ...))
-    end
-    local n = args.n
-    local data = string.pack(fmt, unpack(args, 1, n))
+function M.packinto(fmt, offset, ...)
+    -- 需要往已有缓冲里写某一段时用这个（显式给偏移，不再猜）
+    local off = math.floor(offset)
+    local data = string.pack(fmt, ...)
     return data, off + #data
 end
 
@@ -6024,7 +6037,7 @@ const char kSysStartupLua[] = R"LUA(-- /sys/startup.lua —— 系统 STARTUP（
 --
 -- 这样一来：屏驱不再编进固件，换屏只是往 /runtime/display 或 /sys 放一个 Lua；
 -- 同一个镜像只要是 ESP32-S3 就能跑，屏和板子的差异全在这儿消化。
-local M = { version = "1.6.0" }
+local M = { version = "1.6.4" }
 
 -- 标准库自检：__libs_ready 由 C 侧（agent_engine.cc kStdlibSetup）填空，
 -- 这里只负责把结果写进开机日志，方便串口一眼看出缺哪个库。
@@ -6146,12 +6159,19 @@ function M.libcheck()
         done:write(os.date("%Y-%m-%d %H:%M:%S"), "\n")
         done:close()
     end
-    local fails, names = 0, {}
+    local fails, names, details = 0, {}, {}
     for line in text:gmatch("[^\r\n]+") do
         if line:find("FAIL", 1, true) then
             fails = fails + 1
             local nm = line:match("^%s*(%S+)%s+FAIL")
-            if nm then names[#names + 1] = nm end
+            if nm then
+                names[#names + 1] = nm
+                -- 失败原因也带出来：串口一行能看完 usually 就是文件名 + 一句话
+                local rest = line:match("FAIL%s*(.*)$") or ""
+                rest = rest:gsub("^%s+", "")
+                if #rest > 28 then rest = rest:sub(1, 28) .. "~" end
+                if rest ~= "" then details[#details + 1] = nm .. ":" .. rest end
+            end
         end
     end
     -- 只有全过才写 .done：有失败就下次开机继续报，别让问题安静下去
@@ -6162,8 +6182,12 @@ function M.libcheck()
             done:close()
         end
     end
-    return string.format("libcheck %s%s", fails == 0 and "all pass" or "fail",
-        fails > 0 and ("(" .. table.concat(names, ",") .. ")") or "")
+    if fails > 0 then
+        -- 明细写进 boot.log，同时进返回值，串口就能直接看到卡在哪一步
+        M.boot_log("libcheck fail: " .. table.concat(details, " | "))
+        return "libcheck fail(" .. table.concat(details, " | ") .. ")"
+    end
+    return "libcheck all pass"
 end
 
 -- 首次开机跑一遍 busybox 命令体检（/runtime/shell/smoke.lsh），结果写 /data/shellcheck.txt。

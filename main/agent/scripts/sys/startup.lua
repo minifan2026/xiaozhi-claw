@@ -10,7 +10,7 @@
 --
 -- 这样一来：屏驱不再编进固件，换屏只是往 /runtime/display 或 /sys 放一个 Lua；
 -- 同一个镜像只要是 ESP32-S3 就能跑，屏和板子的差异全在这儿消化。
-local M = { version = "1.6.0" }
+local M = { version = "1.6.4" }
 
 -- 标准库自检：__libs_ready 由 C 侧（agent_engine.cc kStdlibSetup）填空，
 -- 这里只负责把结果写进开机日志，方便串口一眼看出缺哪个库。
@@ -132,12 +132,19 @@ function M.libcheck()
         done:write(os.date("%Y-%m-%d %H:%M:%S"), "\n")
         done:close()
     end
-    local fails, names = 0, {}
+    local fails, names, details = 0, {}, {}
     for line in text:gmatch("[^\r\n]+") do
         if line:find("FAIL", 1, true) then
             fails = fails + 1
             local nm = line:match("^%s*(%S+)%s+FAIL")
-            if nm then names[#names + 1] = nm end
+            if nm then
+                names[#names + 1] = nm
+                -- 失败原因也带出来：串口一行能看完 usually 就是文件名 + 一句话
+                local rest = line:match("FAIL%s*(.*)$") or ""
+                rest = rest:gsub("^%s+", "")
+                if #rest > 28 then rest = rest:sub(1, 28) .. "~" end
+                if rest ~= "" then details[#details + 1] = nm .. ":" .. rest end
+            end
         end
     end
     -- 只有全过才写 .done：有失败就下次开机继续报，别让问题安静下去
@@ -148,8 +155,12 @@ function M.libcheck()
             done:close()
         end
     end
-    return string.format("libcheck %s%s", fails == 0 and "all pass" or "fail",
-        fails > 0 and ("(" .. table.concat(names, ",") .. ")") or "")
+    if fails > 0 then
+        -- 明细写进 boot.log，同时进返回值，串口就能直接看到卡在哪一步
+        M.boot_log("libcheck fail: " .. table.concat(details, " | "))
+        return "libcheck fail(" .. table.concat(details, " | ") .. ")"
+    end
+    return "libcheck all pass"
 end
 
 -- 首次开机跑一遍 busybox 命令体检（/runtime/shell/smoke.lsh），结果写 /data/shellcheck.txt。

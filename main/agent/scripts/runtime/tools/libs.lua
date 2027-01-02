@@ -127,8 +127,9 @@ check("ssl", function()
 end)
 check("re", function()
     local re = require("re")
-    local m = re.match("^[a-z]+", "hello world")
-    return m == "hello", tostring(m)
+    -- 注意两点：re.match(subject, pattern) 无捕获时返回结束位置，取子串用 re.find；re 语法里不要用 ^ 锚点
+    local i, e = re.find("abc123", "[a-z]+")
+    return i == 1 and e == 3, tostring(i) .. "," .. tostring(e)
 end)
 
 function M.run(rest, ctx)

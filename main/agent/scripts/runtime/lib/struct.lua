@@ -4,27 +4,27 @@
 -- （b/B/h/H/i/I/l/L/f/d/c<n>/x/z/s<n> ...），所以设备上不必再背一份实现，
 -- 直接转给 5.4 的 string.pack/unpack，行为与官方版对齐，还更快。
 --
---   struct.pack(fmt, ...)          -> packed [, next_offset]
---   struct.pack(fmt, offset, ...)   -> 从 offset 起覆盖
+--   struct.pack(fmt, ...)           -> packed [, next_offset]
+--   struct.packinto(fmt, off, ...)  -> packed [, 写入后的 offset]
 --   struct.unpack(fmt, s[, offset]) -> v1, v2, ..., next_offset
 --   struct.size(fmt)                -> 字节数
 local M = { _VERSION = "struct 1.0 (device shim over string.pack)" }
 
 local unpack = table.unpack or unpack
 
-local function is_number(v)
-    return type(v) == "number"
+function M.pack(fmt, ...)
+    -- 注意：不能靠"第一个参数是不是数字"来判断 offset —— 那样
+    -- struct.pack(">I2", 0x1234) 里的 0x1234 会被当成偏移吞掉。
+    -- 官方 struct 本来也只有 pack(fmt, ...)，这里保持同样的签名。
+    local n = select("#", ...)
+    local data = string.pack(fmt, ...)
+    return data, 1 + #data
 end
 
-function M.pack(fmt, ...)
-    local args = table.pack(...)
-    local off = 1
-    if args.n > 0 and is_number(args[1]) then
-        off = math.floor(args[1])
-        args = table.pack(select(2, ...))
-    end
-    local n = args.n
-    local data = string.pack(fmt, unpack(args, 1, n))
+function M.packinto(fmt, offset, ...)
+    -- 需要往已有缓冲里写某一段时用这个（显式给偏移，不再猜）
+    local off = math.floor(offset)
+    local data = string.pack(fmt, ...)
     return data, off + #data
 end
 
