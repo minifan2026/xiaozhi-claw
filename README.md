@@ -256,6 +256,58 @@ AgentStartup: startup 1.4.0 | ... | libs 10/10 | crypto sha256=ok hmac=ok | libc
 - `gpio.mode/write/read/scan` 之外新增 `gpio.toggle/pulse/adc`，并给了一个 `gpio` 工具：
   `gpio scan` / `gpio read 4` / `gpio high 4` / `gpio low 4` / `gpio toggle 4` / `gpio pulse 4 20000` / `gpio blink 4 3` / `gpio adc 0`
 
+### 联网与 GPIO 的坑（v2.7.2 修掉的部分）
+
+- `net.probe` 以前是**阻塞 connect**，连一个不通的地址会把 agent 线程卡死，整机看起来"发呆"
+  直到看门狗复位。现在走 `O_NONBLOCK + select + SO_ERROR`，超时就返回。
+- `net.download` 以前**没挂证书包**，只要是 https 就必失败。现在挂 `esp_crt_bundle`，
+  并支持第 4 个 opts 表：`net.download(url, target, timeout, {insecure=,timeout=,headers={...}})`
+  （`headers` 可以是任意请求头，传入即 `esp_http_client_set_header`）。
+- 所有网络 API 前置 `NetReady()`：没连上 WiFi 直接返回 `network down：设备还没连上 WiFi`，
+  不再阻塞。`net.http` 超时上限收到 20s。
+- `curl/wget` 以前走 `net.http`（body 上限 64KB、且要整包进 Lua 字符串），大文件必然截断。
+  现在优先 `net.download` 流式落盘，落盘目标默认是 `/data`。
+- `gpio`：S3 上 22-25 不存在、26-32 被 flash/PSRAM 占用，以前 `write` 会"返回成功但没效果"，
+  现在返回 `nil, "引脚 22 不存在…"` 这样的双返回值。`mode` 支持
+  `out / out_od / in / in_pullup / in_pulldown`；`write/toggle/pulse` 会自动置输出方向；
+  ADC 按 `ch 0-9 = ADC1`、`ch 10-19 = ADC2` 划分并复用 unit（不再每次新建）。
+- 小智内置的短提示音（"滴"）默认静音：`sys.cue(false)` 永久关、`sys.cue(true)` 恢复，
+  只掐提示音，对话语音不受影响。开关落在 `/data/cue.txt`。
+- 自带一个手动巡检命令 `caps [pin]`：验引脚合法性、读写回环、dns/https、分区余量。
+  **故意不放进开机流程** —— 写 GPIO 会动到正在给屏/音频用的 I2C 脚，开机自检容易把总线搞死。
+
+### 互联：把一块裸板当远程 GPIO 扩展（v2.7.2 起）
+
+协议是**一行文本 UDP**（默认 8899），不开 HTTP server，免得跟 Lua 单线程抢锁：
+
+```
+发现：广播 XZD                        → 节点回  XZN <name> <port> <chip>
+命令：XZ1 <token> <op> <args...>      → 回      OK ... / ERR ...
+op:   i(info)  m(pin mode)  w(pin 0|1)  r(pin)  t(toggle)  p(pin us)  a(adc ch)
+```
+
+密钥取 `/data/node.key` > `/data/node.conf` 的 `key=` > 默认 `xiaozhi`；发现包不校验密钥，
+只暴露"这里有个节点"。
+
+裸板那一头，烧 **node 专用镜像**（`build_node.bat`，`sdkconfig.node` 里开了
+`CONFIG_NODE_DEFAULT_ON`）——它首次启动会自动写 `/data/node.conf`（`mode=on`）并起节点服务。
+屏幕有没有都无所谓，屏初始化失败只是一条 warning。
+
+控制那头（正常小智固件）在 shell 里：
+
+```
+node list                # 广播发现，列出 name/ip/port/chip
+node 192.168.1.23 info
+node 192.168.1.23 high 4 # 远程把 pin4 拉高
+node 192.168.1.23 read 4
+node 192.168.1.23 adc 0
+node serve on 8899       # 让这台也当节点（可选）
+```
+
+对应 Lua API：`net.discover([timeout_ms],[port])`、`net.node_call(ip, body, [port], [timeout_ms])`，
+以及 `/runtime/lib/node.lua`（`node.key/frame/call/discover/serve`）。
+两台都要在同一 WiFi 下；广播发现依赖同一网段。
+
 ### 接 PC（签名调用，密钥不上线）
 
 设备侧带纯 Lua 的 SHA-256/HMAC（`/runtime/lib/sha256.lua`，启动时用标准测试向量自检），
@@ -284,8 +336,8 @@ PC 端见 [minifan2026/xiaozhi-claw-pc](https://github.com/minifan2026/xiaozhi-c
 | 编解码 | `hexdump` `base64` `sha256sum` |
 | 系统 | `date` `uptime` `uname` `sleep` `which` `exec` `run` `view` `save` `boot` |
 | 网络 | `ping` `wget` `curl` |
-| 硬件 | `gpio` `disp` `img` `snd` `mem` |
-| Agent | `pcmcp` `libs` `selftest` `install` `upgrade` `newtool` `sh` |
+| 硬件 | `gpio` `disp` `img` `snd` `mem` `caps` |
+| Agent | `pcmcp` `libs` `selftest` `install` `upgrade` `newtool` `sh` `node` |
 
 给 agent 留的两个创作入口：
 

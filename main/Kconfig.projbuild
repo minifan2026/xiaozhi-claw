@@ -1,4 +1,11 @@
 menu "Xiaozhi Assistant"
+    config NODE_DEFAULT_ON
+        bool "Ship as GPIO node (auto-enable UDP node service on first boot)"
+        default n
+        help
+            给裸板用的专用镜像：首次启动自动写 /data/node.conf 并开启 UDP 节点服务，
+            供另一台小智远程读写 GPIO。
+
 
 config OTA_URL
     string "Default OTA URL"

@@ -25,3 +25,4 @@ mmap_generate_*.h
 build_*.log
 serial_*.log
 flash_*.log
+build_node/

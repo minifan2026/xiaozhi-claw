@@ -271,6 +271,18 @@ std::string AgentNode::name() { return g_name; }
 
 void AgentNode::StartIfEnabled() {
     std::string flag = ReadConfValue("mode=");
+#if defined(CONFIG_NODE_DEFAULT_ON)
+    // 裸板专用镜像：没配过 /data/node.conf 的话直接按节点出厂
+    if (flag.empty()) {
+        FILE* f = fopen(kConfPath, "wb");
+        if (f != nullptr) {
+            const char* def = "mode=on\nport=8899\n";
+            fwrite(def, 1, strlen(def), f);
+            fclose(f);
+        }
+        flag = "on";
+    }
+#endif
     if (flag != "on" && flag != "node") return;   // 默认不开，裸板写 mode=on 才起
     std::string port_s = ReadConfValue("port=");
     std::string key = ReadConfValue("key=");
