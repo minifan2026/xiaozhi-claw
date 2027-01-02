@@ -31,7 +31,7 @@ namespace agent {
 
 static const char* TAG = "agent_rt";
 
-static constexpr const char* kSeedVersion = "2.7.1";
+static constexpr const char* kSeedVersion = "2.8.0";
 
 struct SeedFile {
     const char* path;

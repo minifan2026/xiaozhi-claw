@@ -1,6 +1,7 @@
 // agent_node.cc —— 节点模式实现（UDP 文本协议 + 直接操作 GPIO）
 #include "agent/agent_node.h"
 
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -10,6 +11,7 @@
 #include "esp_adc/adc_oneshot.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_netif.h"
 #include "esp_rom_sys.h"
 #include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
@@ -22,16 +24,51 @@ namespace {
 const char* TAG = "AgentNode";
 
 int g_port = 8899;
-std::string g_key = "xiaozhi";
+std::string g_key;              // 空 = 不校验；默认由节点名派生，见 DeriveKey()
 std::string g_name = "xiaozhi-node";
 volatile bool g_run = false;
 TaskHandle_t g_task = nullptr;
 int g_sock = -1;
 adc_oneshot_unit_handle_t g_adc[2] = {nullptr, nullptr};
 
+// 默认密钥 = 节点名最后 6 个字符（小写）。节点名又由 MAC 派生，
+// 所以同网段其他小智只要发现到这台，就能自己算出同一个密钥，不用人工抄。
+std::string DeriveKey() {
+    if (g_name.size() <= 6) {
+        std::string k = g_name;
+        for (auto& c : k) c = static_cast<char>(tolower(c));
+        return k;
+    }
+    std::string k = g_name.substr(g_name.size() - 6);
+    for (auto& c : k) c = static_cast<char>(tolower(c));   // 和 Lua 侧 key_for() 一致：小写
+    return k;
+}
+
 bool PinOk(int pin) {
-    return pin >= 0 && pin < GPIO_NUM_MAX &&
-           GPIO_IS_VALID_GPIO(static_cast<gpio_num_t>(pin));
+    if (pin < 0 || pin >= GPIO_NUM_MAX) return false;
+    if (!GPIO_IS_VALID_GPIO(static_cast<gpio_num_t>(pin))) return false;   // 22-25 不存在
+#if CONFIG_IDF_TARGET_ESP32S3
+    // 26-32 被 SPI0/1（外挂 flash）占用；33-37 在八线 PSRAM 模组（如 N16R8）上被 PSRAM 占用。
+    // 这几根写下去要么没反应，要么直接打挂 flash 访问，所以一律拒绝。
+    if (pin >= 26 && pin <= 37) return false;
+#endif
+    return true;
+}
+
+// 输出脚一律配成"输入+输出"：只设纯输出会把引脚的输入采样关掉，
+// 之后 gpio_get_level() 恒为 0，看起来就像"写了没生效"。
+void SetOut(gpio_num_t g, bool open_drain, bool input_too) {
+    gpio_config_t cfg = {};
+    cfg.pin_bit_mask = 1ULL << static_cast<int>(g);
+    cfg.intr_type = GPIO_INTR_DISABLE;
+    if (input_too) {
+        cfg.mode = open_drain ? GPIO_MODE_INPUT_OUTPUT_OD : GPIO_MODE_INPUT_OUTPUT;
+    } else {
+        cfg.mode = open_drain ? GPIO_MODE_OUTPUT_OD : GPIO_MODE_OUTPUT;
+    }
+    cfg.pull_up_en = GPIO_PULLUP_DISABLE;
+    cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    gpio_config(&cfg);
 }
 
 std::string ReadConfValue(const char* key) {
@@ -77,20 +114,13 @@ int AdcRead(int channel) {
 
 std::string InfoLine() {
     char ip[32] = "-";
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd >= 0) {
-        struct sockaddr_in addr = {};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = inet_addr("8.8.8.8");
-        addr.sin_port = htons(53);
-        if (connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0) {
-            struct sockaddr_in local = {};
-            socklen_t len = sizeof(local);
-            if (getsockname(fd, reinterpret_cast<struct sockaddr*>(&local), &len) == 0) {
-                inet_ntoa_r(local.sin_addr, ip, sizeof(ip));
-            }
+    // 用 netif 直接取 STA 的 IP：UDP connect 探测在刚上电、路由未就绪时会拿到 0.0.0.0
+    esp_netif_t* sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (sta != nullptr) {
+        esp_netif_ip_info_t info = {};
+        if (esp_netif_get_ip_info(sta, &info) == ESP_OK && info.ip.addr != 0) {
+            snprintf(ip, sizeof(ip), IPSTR, IP2STR(&info.ip));
         }
-        close(fd);
     }
     char buf[192];
     snprintf(buf, sizeof(buf), "name=%s port=%d ip=%s auth=%s", g_name.c_str(), g_port, ip,
@@ -132,7 +162,7 @@ std::string HandleCommand(const std::string& line) {
         cfg.pin_bit_mask = 1ULL << pin;
         cfg.intr_type = GPIO_INTR_DISABLE;
         if (mode == "out") {
-            cfg.mode = GPIO_MODE_OUTPUT;
+            cfg.mode = GPIO_MODE_INPUT_OUTPUT;   // 保留输入采样，才能读到写下去的电平
         } else if (mode == "out_od") {
             cfg.mode = GPIO_MODE_INPUT_OUTPUT_OD;
             cfg.pull_up_en = GPIO_PULLUP_ENABLE;
@@ -151,10 +181,10 @@ std::string HandleCommand(const std::string& line) {
     if (op == "w") {
         size_t sp2 = rest.find(' ');
         int level = (sp2 == std::string::npos) ? 0 : atoi(rest.c_str() + sp2 + 1);
-        gpio_set_direction(g, GPIO_MODE_OUTPUT);
+        SetOut(g, false, true);   // 输入+输出，写完能立刻读回
         if (gpio_set_level(g, level ? 1 : 0) != ESP_OK) return "ERR write";
         char buf[32];
-        snprintf(buf, sizeof(buf), "OK %d", level ? 1 : 0);
+        snprintf(buf, sizeof(buf), "OK %d %d", level ? 1 : 0, gpio_get_level(g));
         return buf;
     }
     if (op == "r") {
@@ -163,7 +193,7 @@ std::string HandleCommand(const std::string& line) {
         return buf;
     }
     if (op == "t") {
-        gpio_set_direction(g, GPIO_MODE_OUTPUT);
+        SetOut(g, false, true);
         int level = gpio_get_level(g) ? 0 : 1;
         gpio_set_level(g, level);
         char buf[32];
@@ -174,7 +204,8 @@ std::string HandleCommand(const std::string& line) {
         size_t sp2 = rest.find(' ');
         int us = (sp2 == std::string::npos) ? 1000 : atoi(rest.c_str() + sp2 + 1);
         if (us <= 0) us = 1000;
-        gpio_set_direction(g, GPIO_MODE_OUTPUT);
+        if (us > 100000) us = 100000;   // 最多 100ms，别让 udp 任务霸着 cpu
+        SetOut(g, false, true);
         gpio_set_level(g, 1);
         esp_rom_delay_us(static_cast<uint32_t>(us));
         gpio_set_level(g, 0);
@@ -244,13 +275,22 @@ void NodeTask(void*) {
 void AgentNode::Start(int port, const std::string& key) {
     if (g_run) return;
     g_port = port > 0 ? port : 8899;
-    g_key = key;
     uint8_t mac[6] = {};
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
     char nm[32];
     snprintf(nm, sizeof(nm), "xz-%02X%02X%02X", mac[3], mac[4], mac[5]);
     std::string custom = ReadConfValue("name=");
     g_name = custom.empty() ? nm : custom;
+
+    // 没配 key 就用"名字后 6 位"当默认密钥：控制端发现到这台后能自己算出来，
+    // 既避免同网段任何人裸控引脚，又不用人工抄密钥。要彻底放开就写 key=off。
+    if (key == "off") {
+        g_key.clear();
+    } else if (key.empty()) {
+        g_key = DeriveKey();
+    } else {
+        g_key = key;
+    }
 
     g_run = true;
     if (xTaskCreate(&NodeTask, "agent_node", 4096, nullptr, 4, &g_task) != pdPASS) {

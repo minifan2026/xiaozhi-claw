@@ -17,8 +17,8 @@ local function list_nodes()
     end
     local out = { string.format("发现 %d 个节点：", #nodes) }
     for i, n in ipairs(nodes) do
-        out[#out + 1] = string.format("  %d) %s  %s:%s  %s", i, tostring(n.name), tostring(n.ip),
-            tostring(n.port), tostring(n.chip))
+        out[#out + 1] = string.format("  %d) %s  %s:%s  %s  key=%s", i, tostring(n.name),
+            tostring(n.ip), tostring(n.port), tostring(n.chip), N.key_for(n.name))
     end
     return table.concat(out, "\n")
 end

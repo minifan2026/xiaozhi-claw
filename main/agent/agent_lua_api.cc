@@ -501,13 +501,19 @@ int l_ui_unbind_button(lua_State* L) {
 // 以及 26~32（SPI flash / PSRAM 专用）。所有入口都必须先过这一关，
 // 否则写一个不存在的脚会"返回成功但什么也没发生"，最难查。
 static bool PinUsable(int pin) {
-    return pin >= 0 && pin < GPIO_NUM_MAX &&
-           GPIO_IS_VALID_GPIO(static_cast<gpio_num_t>(pin));
+    if (pin < 0 || pin >= GPIO_NUM_MAX) return false;
+    if (!GPIO_IS_VALID_GPIO(static_cast<gpio_num_t>(pin))) return false;   // 22-25 不存在
+#if CONFIG_IDF_TARGET_ESP32S3
+    // 26-32 是 SPI0/1（外挂 flash）；33-37 在八线 PSRAM 模组（N16R8）上被 PSRAM 占用。
+    // 这两段写下去不是没效果，就是把 flash 访问打挂，所以统一按不可用处理。
+    if (pin >= 26 && pin <= 37) return false;
+#endif
+    return true;
 }
 
 static int PushPinError(lua_State* L, int pin) {
     lua_pushnil(L);
-    lua_pushfstring(L, "invalid pin %d（本板可用 0-21、33-48；22-25 不存在，26-32 被 flash/PSRAM 占用）", pin);
+    lua_pushfstring(L, "invalid pin %d（本板可用 0-21、38-48；22-25 不存在，26-32 给 flash，33-37 给八线 PSRAM）", pin);
     return 2;
 }
 
@@ -545,13 +551,24 @@ int l_gpio_mode(lua_State* L) {
     return 1;
 }
 
+// 把脚配成"输入+输出"。只设纯输出会关掉引脚的输入采样，之后 gpio_get_level()
+// 恒返回 0 —— 表现就是"写成功了但读回来是低"，很多"GPIO 不好使"都是这个。
+static void ConfigureOutput(int pin, bool open_drain) {
+    gpio_config_t cfg = {};
+    cfg.pin_bit_mask = 1ULL << pin;
+    cfg.intr_type = GPIO_INTR_DISABLE;
+    cfg.mode = open_drain ? GPIO_MODE_INPUT_OUTPUT_OD : GPIO_MODE_INPUT_OUTPUT;
+    cfg.pull_up_en = open_drain ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE;
+    cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    gpio_config(&cfg);
+}
+
 int l_gpio_write(lua_State* L) {
     int pin = static_cast<int>(luaL_checkinteger(L, 1));
     int level = static_cast<int>(luaL_checkinteger(L, 2));
     if (!PinUsable(pin)) return PushPinError(L, pin);
     auto gpio = static_cast<gpio_num_t>(pin);
-    // 直接写一个还处于输入态的脚是无效操作，这里顺手切成输出，避免"写了没反应"
-    gpio_set_direction(gpio, GPIO_MODE_OUTPUT);
+    ConfigureOutput(pin, false);
     esp_err_t err = gpio_set_level(gpio, level ? 1 : 0);
     if (err != ESP_OK) {
         lua_pushnil(L);
@@ -584,9 +601,9 @@ int l_gpio_scan(lua_State* L) {
     lua_setfield(L, -2, "levels");
 
     lua_newtable(L);  // pins 元信息
-    lua_pushstring(L, "0-21,33-48");
+    lua_pushstring(L, "0-21,38-48");
     lua_setfield(L, -2, "usable");
-    lua_pushstring(L, "22-25 不存在；26-32 flash/PSRAM 占用；19/20 是 USB-JTAG；43/44 是串口 TX/RX");
+    lua_pushstring(L, "22-25 不存在；26-32 flash 占用；33-37 八线 PSRAM 占用；19/20 是 USB-JTAG；43/44 是串口 TX/RX");
     lua_setfield(L, -2, "reserved");
     lua_setfield(L, -2, "pins");
     return 1;
@@ -633,7 +650,7 @@ int l_gpio_toggle(lua_State* L) {
     int pin = static_cast<int>(luaL_checkinteger(L, 1));
     if (!PinUsable(pin)) return PushPinError(L, pin);
     auto gpio = static_cast<gpio_num_t>(pin);
-    gpio_set_direction(gpio, GPIO_MODE_OUTPUT);
+    ConfigureOutput(pin, false);
     int level = gpio_get_level(gpio) ? 0 : 1;
     gpio_set_level(gpio, level);
     lua_pushinteger(L, level);
@@ -650,7 +667,7 @@ int l_gpio_pulse(lua_State* L) {
         return 2;
     }
     auto gpio = static_cast<gpio_num_t>(pin);
-    gpio_set_direction(gpio, GPIO_MODE_OUTPUT);
+    ConfigureOutput(pin, false);
     gpio_set_level(gpio, 1);
     esp_rom_delay_us(static_cast<uint32_t>(us));
     gpio_set_level(gpio, 0);
